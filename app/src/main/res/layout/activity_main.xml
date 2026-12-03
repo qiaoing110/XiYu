@@ -973,53 +973,6 @@
 
                 <View style="@style/XyDivider" />
 
-                <!-- 2) 全拼专属开关：全拼整句与词库 · 全拼 -->
-                <LinearLayout
-                    android:id="@+id/rowLmQuanpin"
-                    style="@style/XyRow">
-
-                    <FrameLayout
-                        android:id="@+id/boxLmQuanpin"
-                        android:layout_width="28dp"
-                        android:layout_height="28dp"
-                        android:background="@drawable/xy_bg_icon_box">
-
-                        <ImageView
-                            android:id="@+id/iconLmQuanpin"
-                            android:layout_width="16dp"
-                            android:layout_height="16dp"
-                            android:layout_gravity="center"
-                            android:contentDescription="@null"
-                            android:src="@drawable/ic_xy_code"
-                            app:tint="@color/xy_icon_tint_off" />
-                    </FrameLayout>
-
-                    <LinearLayout
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="11dp"
-                        android:layout_weight="1"
-                        android:orientation="vertical">
-
-                        <TextView
-                            style="@style/XyRowTitle"
-                            android:text="@string/xy_lm_quanpin_title" />
-
-                        <TextView
-                            android:id="@+id/textLmQuanpinSubtitle"
-                            style="@style/XyRowSubtitle"
-                            android:text="@string/xy_lm_quanpin_desc" />
-                    </LinearLayout>
-
-                    <com.google.android.material.materialswitch.MaterialSwitch
-                        android:id="@+id/switchLmQuanpin"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="10dp"
-                        android:contentDescription="@string/xy_lm_quanpin_title" />
-                </LinearLayout>
-                <View style="@style/XyDivider" />
-
                 <!-- 颜文字与表情开关 -->
                 <LinearLayout
                     android:id="@+id/rowLmEmoticon"

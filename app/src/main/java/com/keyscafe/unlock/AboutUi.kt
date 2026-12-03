@@ -17,7 +17,7 @@ import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 
-internal const val XY_REPO_URL = "https://github.com/qiaoing888/XiYu"
+internal const val XY_REPO_URL = "https://github.com/qiaoing110/XiYu"
 private const val GPL_LICENSE_URL = "https://www.gnu.org/licenses/gpl-3.0.html"
 
 private data class LicenseItem(
@@ -27,7 +27,7 @@ private data class LicenseItem(
     val url: String? = null
 )
 
-/** 外部链接统一出口：交由系统浏览器打开，应用本身不申请网络权限。 */
+/** 外部链接统一出口：交由系统浏览器打开。 */
 internal fun MainActivity.openExternalUrl(url: String) {
     runCatching {
         startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
@@ -328,7 +328,8 @@ internal fun MainActivity.showLicensesDialog() {
             LicenseItem("Darts-clone", "BSD-2-Clause", R.string.xy_license_code_darts, "https://github.com/s-yata/darts-clone"),
             LicenseItem("libxposed API", "Apache-2.0", R.string.xy_license_code_xposed, "https://github.com/libxposed/api"),
             LicenseItem("AndroidX · Material", "Apache-2.0", R.string.xy_license_code_androidx, null),
-            LicenseItem("Kotlin · Coroutines", "Apache-2.0", R.string.xy_license_code_kotlin, "https://kotlinlang.org")
+            LicenseItem("OkHttp", "Apache-2.0", R.string.xy_license_code_okhttp, "https://square.github.io/okhttp/"),
+            LicenseItem("Kotlin", "Apache-2.0", R.string.xy_license_code_kotlin, "https://kotlinlang.org")
         )
     )
 

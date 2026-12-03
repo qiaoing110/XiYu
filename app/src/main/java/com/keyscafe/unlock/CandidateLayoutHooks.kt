@@ -136,7 +136,7 @@ object CandidateLayoutHooks {
         }?.let { m ->
             XLog.safe("CandidateLayoutHooks.nb0_c_c") {
                 module.hook(m).intercept { chain ->
-                    if (!LmCandidateHooks.isChineseLanguageActive(classLoader)) {
+                    if (!LmCandidateHooks.isChineseLanguageActive()) {
                         return@intercept chain.proceed()
                     }
                     GBOARD_SLOT_COUNT
@@ -152,7 +152,7 @@ object CandidateLayoutHooks {
         }?.let { m ->
             XLog.safe("CandidateLayoutHooks.nb0_c_h") {
                 module.hook(m).intercept { chain ->
-                    if (!LmCandidateHooks.isChineseLanguageActive(classLoader)) {
+                    if (!LmCandidateHooks.isChineseLanguageActive()) {
                         return@intercept chain.proceed()
                     }
                     GBOARD_SLOT_COUNT
@@ -186,7 +186,7 @@ object CandidateLayoutHooks {
                     return@intercept chain.proceed()
                 }
 
-                val isChinese = LmCandidateHooks.isChineseLanguageActive(classLoader)
+                val isChinese = LmCandidateHooks.isChineseLanguageActive()
                 if (!isChinese) {
                     return@intercept chain.proceed()
                 }
@@ -236,7 +236,7 @@ object CandidateLayoutHooks {
         XLog.safe("CandidateLayoutHooks.itemBind") {
             module.hook(bindMethodWithPosition).intercept { chain ->
                 val result = chain.proceed()
-                if (!LmCandidateHooks.isChineseLanguageActive(classLoader)) {
+                if (!LmCandidateHooks.isChineseLanguageActive()) {
                     return@intercept result
                 }
                 val adapter = chain.thisObject
@@ -307,7 +307,7 @@ object CandidateLayoutHooks {
                     module.hook(bindRowMethod).intercept { chain ->
                         val result = chain.proceed()
                         val rowHolder = chain.getArg(0) ?: return@intercept result
-                        if (LmCandidateHooks.isChineseLanguageActive(classLoader)) {
+                        if (LmCandidateHooks.isChineseLanguageActive()) {
                             runCatching { styleExpandedRow(rowHolder) }
                         }
                         result

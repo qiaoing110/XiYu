@@ -128,7 +128,7 @@ const char *const RMB_SECTION_UNITS[] = {"", "万", "亿", "万亿"};
 
 } // namespace
 
-std::string toChineseCurrency(double amount) {
+static std::string toChineseCurrency(double amount) {
     if (!std::isfinite(amount)) return "金额无效";
     if (std::abs(amount) < 0.00001) return "零元整";
     bool isNegative = amount < 0;

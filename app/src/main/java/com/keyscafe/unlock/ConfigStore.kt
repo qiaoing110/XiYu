@@ -40,18 +40,7 @@ object ConfigStore {
     val voiceDoubaoEnabled: Boolean get() = snapshot[Prefs.VOICE_DOUBAO_ENABLED] ?: false
     val voiceDoubaoApiKey: String get() {
         syncPrefsCache()
-        val k = prefs?.getString(Prefs.VOICE_DOUBAO_API_KEY, "")?.trim().orEmpty()
-        if (k.isNotEmpty()) return k
-        return prefs?.getString(Prefs.VOICE_DOUBAO_TOKEN, "")?.trim().orEmpty()
-    }
-    val voiceDoubaoAppId: String get() {
-        syncPrefsCache()
-        return prefs?.getString(Prefs.VOICE_DOUBAO_APP_ID, "")?.trim().orEmpty()
-    }
-    val voiceDoubaoToken: String get() = prefs?.getString(Prefs.VOICE_DOUBAO_TOKEN, "")?.trim().orEmpty()
-    val voiceDoubaoCluster: String get() {
-        syncPrefsCache()
-        return prefs?.getString(Prefs.VOICE_DOUBAO_CLUSTER, "volc.seedasr.sauc.duration")?.trim().let { if (it.isNullOrBlank()) "volc.seedasr.sauc.duration" else it }
+        return prefs?.getString(Prefs.VOICE_DOUBAO_API_KEY, "")?.trim().orEmpty()
     }
     val otpEnhance: Boolean get() = snapshot[Prefs.OTP_ENHANCE] ?: true
     val lab: Boolean get() = snapshot[Prefs.LAB] ?: false
@@ -61,10 +50,8 @@ object ConfigStore {
     val calcRmb: Boolean get() = snapshot[Prefs.CALC_RMB] ?: true
     val calcRadix: Boolean get() = snapshot[Prefs.CALC_RADIX] ?: true
     val lmEnabled: Boolean get() = snapshot[Prefs.LM_ENABLED] ?: true
-    val lmQuanpinMode: Boolean get() = snapshot[Prefs.LM_QUANPIN_MODE] ?: true
     val lmEmoticon: Boolean get() = snapshot[Prefs.LM_EMOTICON] ?: false
     val lmLearning: Boolean get() = snapshot[Prefs.LM_LEARNING] ?: true
-    val lmNextWord: Boolean get() = snapshot[Prefs.LM_NEXT_WORD] ?: true
     val lmLongPhraseAggressive: Boolean get() = snapshot[Prefs.LM_LONG_PHRASE_AGGRESSIVE] ?: true
     val userLexiconTsv: String get() = prefs?.getString(Prefs.LM_USER_LEXICON_TSV, "") ?: ""
     val userLexiconVersion: Long get() = prefs?.getLong(Prefs.LM_LEXICON_VERSION, 0L) ?: 0L
@@ -155,8 +142,7 @@ object ConfigStore {
         reload()
     }
 
-    // 读取并与落盘内容对齐，供广播来源校验使用。
-    // 令牌缺失时由宿主进程自己生成，避免必须先在 UI 里打开一次模块。
+    // 清空时间戳晚于远端词库快照版本时，跳过旧快照导入
     fun shouldSkipLexiconImport(remoteVersion: Long): Boolean =
         lastClearTimestamp > remoteVersion
 
@@ -247,7 +233,6 @@ object ConfigStore {
         val changed = (next != snapshot)
         snapshot = next
         XyCore.lmSetLongPhraseAggressive(lmLongPhraseAggressive)
-        XyCore.lmSetQuanpinMode(lmQuanpinMode)
         if (changed) {
             for (l in listeners) runCatching { l() }
         }

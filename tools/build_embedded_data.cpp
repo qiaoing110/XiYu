@@ -2,12 +2,12 @@
 //
 // 用法示例：
 //   g++ -O2 -std=c++17 tools/build_embedded_data.cpp -o /tmp/build_embedded_data
-//   /tmp/build_embedded_data --dict-dir /home/king/桌面/词库/cn_dicts
-//       --gram /home/king/桌面/词库/wanxiang-lts-zh-hans.gram
-//       --profile core --out docs/lexicon-build/core_A.bin --stats
+//   /tmp/build_embedded_data --dict-dir /path/to/cn_dicts \
+//       --gram /path/to/wanxiang-lts-zh-hans.gram \
+//       --profile standard --out app/src/main/cpp/xy_embedded.bin --stats
 //
-// 与旧版一次性脚本相比：
-//   1. 路径全部改为命令行参数，不再写死 /home/king/下载；
+// 特性说明：
+//   1. 路径全部通过命令行参数传入；
 //   2. 五库合并：8105 / 41448 / base / ext / others / tencent，按 profile 分层；
 //   3. tencent 无注音词用字表自动注音，多音字生成有限变体；
 //   4. 用 base/ext 自带注音做抽样准确率验证，低于阈值直接失败；

@@ -28,44 +28,6 @@ internal fun countChineseCharacters(text: String): Int =
 
 internal fun containsChinese(text: CharSequence?): Boolean = XyCore.containsChinese(text)
 
-internal fun hasSufficientNativeCoverage(
-    chineseCount: Int,
-    syllableMatchCount: Int,
-    expectedLength: Int
-): Boolean = chineseCount >= 5 && (expectedLength <= 0 || syllableMatchCount >= GBOARD_SLOT_COUNT)
-
-private val STANDALONE_PINYIN_SYLLABLES = setOf(
-    "a", "ai", "an", "ang", "ao",
-    "e", "ei", "en", "eng", "er",
-    "o", "ou"
-)
-
-private val PINYIN_FINALS = setOf(
-    "a", "o", "e", "i", "u", "v", "ü",
-    "ai", "ei", "ao", "ou", "an", "en", "in", "un", "vn", "ün",
-    "ang", "eng", "ing", "ong",
-    "ia", "ie", "iao", "iu", "ian", "iang", "iong",
-    "ua", "uo", "uai", "ui", "uan", "uang", "ue", "ve", "üe", "van", "üan"
-)
-
-private val W_FINALS = setOf("a", "ai", "an", "ang", "ei", "en", "eng", "o", "u")
-private val Y_FINALS = setOf("a", "an", "ang", "ao", "e", "i", "in", "ing", "o", "ong", "ou", "u", "uan", "ue", "un")
-
-private fun isValidFullPinyinSyllable(s: String): Boolean {
-    if (s.isEmpty() || s.length > 6) return false
-    if (s in STANDALONE_PINYIN_SYLLABLES) return true
-    if (s.startsWith("w")) return s.substring(1) in W_FINALS
-    if (s.startsWith("y")) return s.substring(1) in Y_FINALS
-    val rest = if (s.startsWith("zh") || s.startsWith("ch") || s.startsWith("sh")) {
-        s.substring(2)
-    } else if (s[0] in "bpmfdtnlgkhjqxrzcs") {
-        s.substring(1)
-    } else {
-        return false
-    }
-    return rest in PINYIN_FINALS
-}
-
 private val ASCII_KAOMOJI_SET = setOf(
     "t_t", "q_q", "o_o", "u_u", "v_v", "x_x", "p_q", "d_b",
     "tat", "qaq", "qvq", "owo", "uwu", "orz", "otz", "qwq",
@@ -110,84 +72,9 @@ internal fun isEmoticonOrKaomoji(text: String?): Boolean {
 internal fun normalizeSpellText(rawText: String): String =
     rawText.trim().lowercase().replace(Regex("[\\s']+"), "'").trim('\'')
 
-internal fun countQuanpinSyllables(cleanPinyin: String): Int {
-    val s = cleanPinyin.trim().lowercase().filter { it in 'a'..'z' || it == 'ü' }
-    val n = s.length
-    if (n == 0) return 0
-
-    val bestPenalty = IntArray(n + 1) { Int.MAX_VALUE / 2 }
-    val bestSyllables = IntArray(n + 1) { Int.MAX_VALUE / 2 }
-    bestPenalty[0] = 0
-    bestSyllables[0] = 0
-
-    for (i in 0 until n) {
-        val curPen = bestPenalty[i]
-        val curSyl = bestSyllables[i]
-        if (curPen >= Int.MAX_VALUE / 4) continue
-
-        val maxEnd = minOf(n, i + 6)
-        for (j in (i + 1)..maxEnd) {
-            val sub = s.substring(i, j)
-            val stepPenalty = when {
-                isValidFullPinyinSyllable(sub) -> 0
-                sub == "zh" || sub == "ch" || sub == "sh" || j == i + 1 -> 1
-                else -> continue
-            }
-            val nextPen = curPen + stepPenalty
-            val nextSyl = curSyl + 1
-            if (nextPen < bestPenalty[j] || (nextPen == bestPenalty[j] && nextSyl < bestSyllables[j])) {
-                bestPenalty[j] = nextPen
-                bestSyllables[j] = nextSyl
-            }
-        }
-    }
-    return bestSyllables[n].coerceAtLeast(1)
-}
-
-internal fun estimateSyllableCount(
-    rawSpellWithApos: String?,
-    cleanPinyin: String?,
-    quanpinMode: Boolean = true
-): Int {
-    if (cleanPinyin.isNullOrBlank()) return 0
-    if (!rawSpellWithApos.isNullOrBlank() && rawSpellWithApos.contains('\'')) {
-        val explicitCount = rawSpellWithApos.split('\'').count { it.isNotBlank() }
-        if (explicitCount > 0) return explicitCount
-    }
-    if (!quanpinMode) return 0
-    return countQuanpinSyllables(cleanPinyin)
-}
-
-internal fun <T> filterCandidatesBySyllableLength(
-    items: List<T>,
-    syllableCount: Int,
-    userShortcuts: Set<String> = emptySet(),
-    textExtractor: (T) -> String?
-): List<T> {
-    if (syllableCount <= 0 || items.isEmpty()) return items
-
-    // 严禁出现 > syllableCount 的跨长度联想词；保留 <= syllableCount 的真实字词并按字长层级从长到短稳定排列
-    val boundedMatches = items.filter { item ->
-        val text = textExtractor(item) ?: return@filter true
-        if (text in userShortcuts) return@filter true
-        val zhCount = countChineseCharacters(text)
-        zhCount in 0..syllableCount
-    }
-    if (boundedMatches.isEmpty()) return items
-
-    return boundedMatches.sortedByDescending { item ->
-        val text = textExtractor(item) ?: return@sortedByDescending 0
-        if (text in userShortcuts) {
-            Int.MAX_VALUE
-        } else {
-            countChineseCharacters(text)
-        }
-    }
-}
-
 /**
- * 语言模型与词库候选词 Hook
- * 1. 支持「通用智能记忆与重排（适用全拼/双拼/五笔）」与「全拼整句与词库增强（全拼专属）」双模式独立控制
+ * 语言模型与个人词库候选词 Hook
+ * 1. 通用智能记忆与 N-gram 语境重排（适用全拼/双拼/五笔/九键）
  * 2. 监听文本上屏，更新本地动态记忆并支持 3 秒内退格事务回退
  * 3. 支持个人词库管理（编码/上文快捷短语直推、坏词剔除与防复发压制、跨进程实时同步）
  * 4. 补偿三星键盘工具栏折叠与上屏瞬间的 SpellText 残影，保证 @上文 语境短语可触发
@@ -568,7 +455,7 @@ object LmCandidateHooks {
 
     // 拼写文本变化统一入口：更新组合态；若晚于 eb0.a.l 到达，立即用最新拼写重算候选
     private fun onSpellTextChanged(rawText: String, classLoader: ClassLoader) {
-        if (!isChineseLanguageActive(classLoader)) {
+        if (!isChineseLanguageActive()) {
             latestSpellText = ""
             isSpellComposingActive = false
             currentActivePinyin = ""
@@ -781,18 +668,18 @@ object LmCandidateHooks {
     // 分句截断与中文判定由 native 实现，与词库侧的边界规则保持一致
     private fun truncateToSentence(ctx: String): String = XyCore.truncateSentence(ctx)
 
-    internal fun isChineseLanguageActive(classLoader: ClassLoader? = null): Boolean {
+    internal fun isChineseLanguageActive(): Boolean {
         val now = System.currentTimeMillis()
         if (now - lastLanguageCheckTime < 250L) {
             return cachedIsChinese
         }
-        val isZh = queryIsChineseActive(classLoader)
+        val isZh = queryIsChineseActive()
         cachedIsChinese = isZh
         lastLanguageCheckTime = now
         return isZh
     }
 
-    private fun queryIsChineseActive(classLoader: ClassLoader? = null): Boolean {
+    private fun queryIsChineseActive(): Boolean {
         // 1. 优先通过 SpellTextViewModel.isChinesePinyinKeypad()
         val vm = spellTextViewModelRef?.get()
         if (vm != null) {
@@ -819,11 +706,8 @@ object LmCandidateHooks {
             val imm = ContextCompat.getSystemService(service, android.view.inputmethod.InputMethodManager::class.java)
             val subtype = runCatching { imm?.currentInputMethodSubtype }.getOrNull()
             if (subtype != null) {
-                val tag = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
-                    subtype.languageTag.ifEmpty { subtype.locale }
-                } else {
-                    subtype.locale
-                }
+                @Suppress("DEPRECATION")
+                val tag = subtype.languageTag.ifEmpty { subtype.locale }
                 if (tag.isNotEmpty()) {
                     return tag.startsWith("zh", ignoreCase = true)
                 }
@@ -857,7 +741,6 @@ object LmCandidateHooks {
                         ConfigStore.attachStorage(filesDir)
                         ConfigStore.registerReceiver(service.applicationContext ?: service)
                         XyCore.lmSetLongPhraseAggressive(ConfigStore.lmLongPhraseAggressive)
-                        XyCore.lmSetQuanpinMode(ConfigStore.lmQuanpinMode)
                         // 启动词库同步放到后台，避免阻塞输入法启动
                         val localDictFile = if (filesDir != null) File(filesDir, "xy_user_dict.dat") else null
                         val localModTime = if (localDictFile?.exists() == true) localDictFile.lastModified() else 0L
@@ -1072,7 +955,7 @@ object LmCandidateHooks {
                         val rawList = chain.getArg(0) as? List<Any>
                         val slot = chain.getArg(1) as? Int ?: 0
                         val rawHasChinese = rawList?.any { containsChinese(getCandidateText(it).orEmpty()) } == true
-                        val isZh = isChineseLanguageActive(classLoader) || rawHasChinese
+                        val isZh = isChineseLanguageActive() || rawHasChinese
                         if (rawHasChinese) {
                             cachedIsChinese = true
                             lastLanguageCheckTime = System.currentTimeMillis()
@@ -1088,7 +971,7 @@ object LmCandidateHooks {
                         var workingList: ArrayList<Any>? = null
                         var listModified = false
 
-                        if ((ConfigStore.lmEnabled || ConfigStore.lmQuanpinMode) && rawList != null) {
+                        if (ConfigStore.lmEnabled && rawList != null) {
                             // 注入前保存原生快照，供拼写修正重推使用
                             lastRawNativeList = ArrayList<Any>(rawList)
                             lastRawNativeTime = System.currentTimeMillis()
@@ -1156,7 +1039,7 @@ object LmCandidateHooks {
                         @Suppress("UNCHECKED_CAST")
                         val rawList = chain.getArg(0) as? List<Any>
                         val rawHasChinese = rawList?.any { containsChinese(getCandidateText(it).orEmpty()) } == true
-                        val isZh = isChineseLanguageActive(classLoader) || rawHasChinese
+                        val isZh = isChineseLanguageActive() || rawHasChinese
                         if (rawHasChinese) {
                             cachedIsChinese = true
                             lastLanguageCheckTime = System.currentTimeMillis()
@@ -1172,7 +1055,7 @@ object LmCandidateHooks {
                         var workingList: ArrayList<Any>? = null
                         var listModified = false
 
-                        if ((ConfigStore.lmEnabled || ConfigStore.lmQuanpinMode) && rawList != null) {
+                        if (ConfigStore.lmEnabled && rawList != null) {
                             // 注入前保存原生快照，供拼写修正重推使用
                             lastRawNativeList = ArrayList<Any>(rawList)
                             lastRawNativeTime = System.currentTimeMillis()
@@ -1296,7 +1179,7 @@ object LmCandidateHooks {
         runCatching {
             val service = serviceRef?.get() ?: return false
             if (isLmUnsupportedInputType(service.currentInputEditorInfo)) return false
-            if (!isChineseLanguageActive(classLoader)) return false
+            if (!isChineseLanguageActive()) return false
 
             val ic = service.currentInputConnection
             val rawContext = ic?.getTextBeforeCursor(32, 0)?.toString() ?: ""
@@ -1374,7 +1257,6 @@ object LmCandidateHooks {
 
             val py = cleanPinyinInput
             val pyForSentence = rawSpellWithApos
-            val candidateInput = py ?: ""
             if (!py.isNullOrBlank()) {
                 currentActivePinyin = py
             }
@@ -1401,28 +1283,9 @@ object LmCandidateHooks {
             }
 
             val universalEnabled = ConfigStore.lmEnabled
-            val quanpinEnabled = ConfigStore.lmQuanpinMode
-            XyCore.lmSetQuanpinMode(quanpinEnabled)
-
-            val syllableCount = estimateSyllableCount(pyForSentence, py, quanpinEnabled)
-
             val wasInitiallyEmpty = list.isEmpty()
 
-            // 原生候选已有充足中文覆盖时跳过词库/整句额外注入，仅保留个人词库直推
-            // 避免在三星引擎已给出良好结果时注入冗余候选，保持候选栏自然简洁
-            val nativeSyllableMatchCount = if (syllableCount > 0) {
-                list.count { item ->
-                    val text = getCandidateText(item)
-                    text != null && countChineseCharacters(text) == syllableCount
-                }
-            } else {
-                chineseInListCount
-            }
-            val nativeSufficient =
-                hasSufficientNativeCoverage(chineseInListCount, nativeSyllableMatchCount, syllableCount)
-
             val syntheticList = ArrayList<Any>()
-            val userShortcuts = HashSet<String>(4)
             synchronized(syntheticCandidates) {
                 syntheticCandidates.clear()
             }
@@ -1436,7 +1299,6 @@ object LmCandidateHooks {
                 val userWords = XyCore.lmQueryUserCandidates(queryKey, contextBefore, 2)
                 for (w in userWords) {
                     if (w.isNotBlank() && !(skipLastCommitted && w == lastCommittedWord)) {
-                        userShortcuts.add(w)
                         if (!existing.contains(w)) {
                             val newCand = createCandidate(classLoader, w, py ?: "")
                             if (newCand != null) {
@@ -1449,50 +1311,9 @@ object LmCandidateHooks {
                 }
             }
 
-            // 空列表且处于闲置态时保持工具栏；有编码输入时继续走词库/整句注入
-            if (wasInitiallyEmpty && syntheticList.isEmpty() && py.isNullOrBlank()) {
+            // 空列表且无自定义短语注入时保持工具栏
+            if (wasInitiallyEmpty && syntheticList.isEmpty()) {
                 return false
-            }
-
-            // 4.1 全拼词格整句求解 (双拼/五笔关闭 lmQuanpinMode 时跳过)
-            // 严格要求整句字数与当前输入音节数一致，防止跨长度联想到更长短语
-            if (quanpinEnabled && !nativeSufficient && XyCore.isDictReady() && !pyForSentence.isNullOrBlank() && py != null && py.length >= 6) {
-                val decodedSentence = XyCore.lmDecodeSentence(contextBefore, pyForSentence)
-                if (!decodedSentence.isNullOrBlank() && decodedSentence.length <= 24) {
-                    val decodedLen = countChineseCharacters(decodedSentence)
-                    if ((syllableCount <= 0 || decodedLen == syllableCount) && !existing.contains(decodedSentence)) {
-                        val newCand = createCandidate(classLoader, decodedSentence, candidateInput)
-                        if (newCand != null) {
-                            syntheticList.add(newCand)
-                            existing.add(decodedSentence)
-                            XLog.i("全拼整句解码入池: [$pyForSentence] -> '$decodedSentence'")
-                        }
-                    }
-                }
-            }
-
-            // 4.2 全拼词库真实词条与前缀单字补齐 (非全拼模式跳过；原生候选已充足时跳过)
-            if (quanpinEnabled && !nativeSufficient && XyCore.isDictReady() && !py.isNullOrBlank()) {
-                val dictWords = XyCore.dictQueryPinyin(queryKey ?: py, 24)
-                for (w in dictWords) {
-                    if (w.isBlank() || existing.contains(w)) continue
-                    val cCount = countChineseCharacters(w)
-                    if (syllableCount > 0) {
-                        // 原生候选已有中文且音节数 >= 2 时，仅注入完整音节长度词条，
-                        // 短于当前音节的前缀单字保留给原生引擎进行分步选词
-                        if (hasChineseInList && syllableCount >= 2) {
-                            if (cCount != syllableCount) continue
-                        } else if (cCount !in 1..syllableCount) {
-                            continue
-                        }
-                    }
-                    val newCand = createCandidate(classLoader, w, candidateInput)
-                    if (newCand != null) {
-                        syntheticList.add(newCand)
-                        existing.add(w)
-                        XLog.i("全拼词库候选入池: [$py] -> '$w'")
-                    }
-                }
             }
 
             if (syntheticList.isNotEmpty()) {
@@ -1513,21 +1334,7 @@ object LmCandidateHooks {
 
             if (list.isEmpty()) return false
 
-            // 5. 按拼音音节数严格过滤跨长度联想（杜绝 > syllableCount 的候选），并按全长 -> 前缀词 -> 单字层级排序
-            if (syllableCount > 0) {
-                val before = list.size
-                val filtered = filterCandidatesBySyllableLength(list, syllableCount, userShortcuts) { item ->
-                    getCandidateText(item)
-                }
-                if (filtered.isNotEmpty() && filtered != list) {
-                    list.clear()
-                    list.addAll(filtered)
-                    listModified = true
-                    XLog.i("音节长度层级过滤: syllables=$syllableCount, $before -> ${filtered.size}")
-                }
-            }
-
-            // 6. 候选词统一综合打分重排 (含 N-gram 语境消歧、个人记忆提权、防复发坏词压制与翻转门禁)
+            // 5. 候选词统一综合打分重排 (含 N-gram 语境消歧、个人记忆提权、防复发坏词压制与翻转门禁)
             val candTexts = Array(list.size) { i ->
                 getCandidateText(list[i]) ?: ""
             }
@@ -1557,7 +1364,7 @@ object LmCandidateHooks {
                     list.addAll(reorderedList)
                     listModified = true
                     val topAfter = getCandidateText(list[0]) ?: ""
-                    XLog.i("候选统一重排完成: [ctx: '$contextBefore', code: '$py', qp=$quanpinEnabled] 首选: '$topBefore' -> '$topAfter'")
+                    XLog.i("候选统一重排完成: [ctx: '$contextBefore', code: '$py'] 首选: '$topBefore' -> '$topAfter'")
                 }
             }
 
@@ -1706,7 +1513,7 @@ object LmCandidateHooks {
 
                     val r = chain.proceed()
 
-                    if (isChineseLanguageActive(classLoader) && word.isNotBlank() && (ConfigStore.lmEnabled || ConfigStore.lmQuanpinMode)) {
+                    if (isChineseLanguageActive() && word.isNotBlank() && ConfigStore.lmEnabled) {
                         recordCommitInternal(word, py, classLoader)
                     }
 
@@ -1719,7 +1526,7 @@ object LmCandidateHooks {
             XLog.safe("LmCandidateHooks.deleteSurroundingText") {
                 module.hook(m).intercept { chain ->
                     val beforeLen = chain.getArg(0) as? Int ?: 0
-                    if (isChineseLanguageActive(classLoader) && beforeLen > 0 && ConfigStore.lmEnabled && ConfigStore.lmLearning) {
+                    if (isChineseLanguageActive() && beforeLen > 0 && ConfigStore.lmEnabled && ConfigStore.lmLearning) {
                         checkAndRollbackCommit(beforeLen)
                     }
                     chain.proceed()
@@ -1731,7 +1538,7 @@ object LmCandidateHooks {
             XLog.safe("LmCandidateHooks.deleteSurroundingTextInCodePoints") {
                 module.hook(m).intercept { chain ->
                     val beforeLen = chain.getArg(0) as? Int ?: 0
-                    if (isChineseLanguageActive(classLoader) && beforeLen > 0 && ConfigStore.lmEnabled && ConfigStore.lmLearning) {
+                    if (isChineseLanguageActive() && beforeLen > 0 && ConfigStore.lmEnabled && ConfigStore.lmLearning) {
                         checkAndRollbackCommit(beforeLen)
                     }
                     chain.proceed()
@@ -1897,12 +1704,6 @@ object LmCandidateHooks {
         val resolvedInfo = info ?: fallbackInfo ?: return false
         if (resolvedInfo.committed) {
             return true
-        }
-
-        // 多音节打字状态下，单字点击绝不走合成整句提交，交由原生分步选词处理
-        val activeSyls = estimateSyllableCount(latestSpellText, currentActivePinyin, ConfigStore.lmQuanpinMode)
-        if (isSpellComposingActive && activeSyls >= 2 && countChineseCharacters(resolvedInfo.text) == 1) {
-            return false
         }
 
         resolvedInfo.committed = true
@@ -2082,8 +1883,8 @@ object LmCandidateHooks {
 
     // setSpell 晚于候选管线到达时，用最新拼写重算候选
     private fun reemitWithLatestSpell(classLoader: ClassLoader) {
-        if (!ConfigStore.lmEnabled && !ConfigStore.lmQuanpinMode) return
-        if (!isChineseLanguageActive(classLoader)) return
+        if (!ConfigStore.lmEnabled) return
+        if (!isChineseLanguageActive()) return
         val emitter = emitterInstanceRef?.get() ?: return
         val mL = emitterMethodL
         val mA = emitterMethodA

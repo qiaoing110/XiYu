@@ -30,14 +30,10 @@
     <color name="xy_status_on_dot">#28CD41</color>
 
     <color name="xy_status_off_bg">#1AFF3B30</color>
-    <color name="xy_status_off_border">#38FF3B30</color>
     <color name="xy_status_off_text">#D70015</color>
     <color name="xy_status_off_dot">#FF3B30</color>
 
     <!-- 代码徽章与速查 -->
     <color name="xy_badge_bg">#F1F3F8</color>
     <color name="xy_badge_text">#3478F6</color>
-    <color name="xy_code_box_bg">#F6F7FB</color>
-    <color name="xy_code_badge_bg">#FFFFFF</color>
-    <color name="xy_switch_track_off">#E5E7EB</color>
 </resources>

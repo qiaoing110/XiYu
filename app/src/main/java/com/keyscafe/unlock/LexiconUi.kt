@@ -3,14 +3,10 @@ package com.keyscafe.unlock
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
-import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.text.Editable
 import android.text.TextUtils
-import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -20,9 +16,7 @@ import android.view.ViewGroup
 import android.widget.BaseAdapter
 import android.widget.CheckBox
 import android.widget.EditText
-import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
@@ -32,7 +26,7 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import kotlin.math.abs
 
 internal fun MainActivity.showLexiconManagerDialog() {
-val activity = this
+    val activity = this
     pullLexiconSnapshotFromRemote()
 
     val root = LinearLayout(this).apply {

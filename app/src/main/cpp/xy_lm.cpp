@@ -69,75 +69,12 @@ struct EmbHeader {
 };
 #pragma pack(pop)
 
-struct DictHeader {
-    char magic[8];             // "XYDICT01"
-    uint32_t version;          // 1
-    uint32_t word_count;
-    uint32_t pinyin_count;
-    uint32_t py_trie_offset;
-    uint32_t py_trie_units;
-    uint32_t word_trie_offset;
-    uint32_t word_trie_units;
-    uint32_t data_offset;
-    uint32_t data_size;
-    uint32_t reserved[6];
-};
-
-// 词典分成两层：内置 core（嵌入式 .so 的 .rodata）+ 可选 ext（filesDir/xy_dict.bin）
-// 查询时先 core 后 ext，按权重合并；ext 未加载时保持旧的免锁读取路径。
-struct DictLayer {
-    Darts::DoubleArray py_trie;
-    Darts::DoubleArray word_trie;
-    int fd = -1;
-    void *mmap_addr = nullptr;
-    size_t mmap_size = 0;
-    const uint8_t *data_blob = nullptr;
-    size_t data_size = 0;
-    bool loaded = false;
-    bool embedded = false;
-    std::string path;
-    uint32_t word_count = 0;
-    uint32_t py_count = 0;
-};
-
-static std::mutex g_dict_mutex;
-static DictLayer g_dict_core;
-static DictLayer g_dict_ext;
-// true 表示没有外置层，查询可以免锁；加载 ext 后置 false，回到加锁路径
-static std::atomic<bool> g_dict_is_embedded{true};
-
-static inline bool dict_any_loaded() {
-    return g_dict_core.loaded || g_dict_ext.loaded;
-}
-
-static void unload_dict_layer(DictLayer &layer) {
-    if (layer.mmap_addr) {
-        munmap(layer.mmap_addr, layer.mmap_size);
-    }
-    if (layer.fd >= 0) {
-        close(layer.fd);
-    }
-    layer.fd = -1;
-    layer.mmap_addr = nullptr;
-    layer.mmap_size = 0;
-    layer.data_blob = nullptr;
-    layer.data_size = 0;
-    layer.loaded = false;
-    layer.embedded = false;
-    layer.path.clear();
-    layer.word_count = 0;
-    layer.py_count = 0;
-    // Darts::DoubleArray 不可拷贝赋值；loaded=false 后不会再解引用旧指针，
-    // 下次加载必须重新 set_array（内置/外置加载路径都会这么做）。
-}
-
 static std::mutex g_user_mem_mutex;
 static std::unordered_map<std::string, std::vector<UserMemoryEntry>> g_user_memory;
 static std::unordered_map<std::string, std::vector<UserMemoryEntry>> g_user_pinyin_memory;
 static std::unordered_map<std::string, int64_t> g_suppressed_words;
 static std::string g_storage_path;
 
-static std::atomic<bool> g_quanpin_mode{true};
 static std::atomic<bool> g_aggressive_long_phrase{true};
 
 inline std::string clean_pinyin_string(const char *pinyin) {
@@ -425,26 +362,6 @@ bool load_embedded_model_locked() {
         g_lm_da_size = hdr->lm_units;
     }
 
-    if (hdr->dict_py_offset > 0 && hdr->dict_py_units > 0 &&
-        hdr->dict_word_offset > 0 && hdr->dict_word_units > 0 &&
-        hdr->dict_data_offset > 0 && hdr->dict_data_size > 0 &&
-        static_cast<size_t>(hdr->dict_py_offset) + static_cast<size_t>(hdr->dict_py_units) * 4 <= emb_size &&
-        static_cast<size_t>(hdr->dict_word_offset) + static_cast<size_t>(hdr->dict_word_units) * 4 <= emb_size &&
-        static_cast<size_t>(hdr->dict_data_offset) + static_cast<size_t>(hdr->dict_data_size) <= emb_size) {
-        // 内置层直接指向 .rodata，不拥有 mmap
-        unload_dict_layer(g_dict_core);
-        g_dict_core.py_trie.set_array(ptr + hdr->dict_py_offset, hdr->dict_py_units);
-        g_dict_core.word_trie.set_array(ptr + hdr->dict_word_offset, hdr->dict_word_units);
-        g_dict_core.data_blob = ptr + hdr->dict_data_offset;
-        g_dict_core.data_size = hdr->dict_data_size;
-        g_dict_core.loaded = true;
-        g_dict_core.embedded = true;
-        g_dict_core.path = "[内置只读词库]";
-        // reserved[0]/[1] 为真实词条数与拼音键数，缺失时回退 trie 单元数
-        g_dict_core.word_count = hdr->reserved[0] > 0 ? hdr->reserved[0] : hdr->dict_word_units;
-        g_dict_core.py_count = hdr->reserved[1] > 0 ? hdr->reserved[1] : hdr->dict_py_units;
-    }
-
     return true;
 }
 
@@ -516,82 +433,6 @@ bool load_lm_file_locked(const std::string &file_path) {
     return true;
 }
 
-bool load_dict_file_locked(const std::string &file_path, DictLayer &layer) {
-    if (file_path.empty()) return false;
-    if (layer.loaded && !layer.embedded && layer.path == file_path) {
-        return true;
-    }
-
-    int fd = open(file_path.c_str(), O_RDONLY);
-    if (fd < 0) return false;
-
-    struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(DictHeader))) {
-        close(fd);
-        return false;
-    }
-
-    size_t file_size = static_cast<size_t>(st.st_size);
-    void *mapped = mmap(nullptr, file_size, PROT_READ, MAP_SHARED, fd, 0);
-    if (mapped == MAP_FAILED) {
-        close(fd);
-        return false;
-    }
-
-    const char *ptr = static_cast<const char *>(mapped);
-    if (std::memcmp(ptr, "XYDICT01", 8) != 0) {
-        munmap(mapped, file_size);
-        close(fd);
-        return false;
-    }
-
-    if (file_size < sizeof(DictHeader)) {
-        munmap(mapped, file_size);
-        close(fd);
-        return false;
-    }
-    const DictHeader *header = reinterpret_cast<const DictHeader *>(ptr);
-    if (header->version != 1) {
-        munmap(mapped, file_size);
-        close(fd);
-        return false;
-    }
-    size_t py_off = header->py_trie_offset;
-    size_t py_units = header->py_trie_units;
-    size_t word_off = header->word_trie_offset;
-    size_t word_units = header->word_trie_units;
-    size_t data_off = header->data_offset;
-    size_t data_size = header->data_size;
-    // 拒绝零长度、越界与未对齐的 section，避免损坏文件导致越界读
-    if (py_units == 0 || word_units == 0 || data_size == 0 ||
-        (py_off & 3) || (word_off & 3) || (data_off & 3) ||
-        py_off < sizeof(DictHeader) || word_off < sizeof(DictHeader) || data_off < sizeof(DictHeader) ||
-        py_off + py_units * 4 > file_size ||
-        word_off + word_units * 4 > file_size ||
-        data_off + data_size > file_size) {
-        munmap(mapped, file_size);
-        close(fd);
-        return false;
-    }
-
-    // 校验通过后再替换旧层，避免损坏文件把可用词库清掉
-    unload_dict_layer(layer);
-    layer.fd = fd;
-    layer.mmap_addr = mapped;
-    layer.mmap_size = file_size;
-    layer.path = file_path;
-    layer.word_count = header->word_count;
-    layer.py_count = header->pinyin_count;
-    layer.py_trie.set_array(ptr + header->py_trie_offset, header->py_trie_units);
-    layer.word_trie.set_array(ptr + header->word_trie_offset, header->word_trie_units);
-    layer.data_blob = reinterpret_cast<const uint8_t *>(ptr + header->data_offset);
-    layer.data_size = header->data_size;
-    layer.loaded = true;
-    layer.embedded = false;
-
-    return true;
-}
-
 struct PrecomputedTail {
     size_t node_pos;
     float tail_weight;
@@ -648,22 +489,6 @@ float query_lm_ngram_prepared(const std::vector<PrecomputedTail> &prep_tails, co
     return best_score;
 }
 
-float query_dict_word_prior(const std::string &word) {
-    if (word.empty() || !dict_any_loaded()) return 0.0f;
-    int wt = 0;
-    if (g_dict_core.loaded) {
-        wt = g_dict_core.word_trie.exactMatchSearch<int>(word.c_str(), word.length());
-    }
-    if (g_dict_ext.loaded) {
-        int ext_wt = g_dict_ext.word_trie.exactMatchSearch<int>(word.c_str(), word.length());
-        if (ext_wt > wt) wt = ext_wt;
-    }
-    if (wt > 0) {
-        return std::log10(static_cast<float>(wt)) * 1.5f;
-    }
-    return 0.0f;
-}
-
 struct NextWordScore {
     std::string word;
     int value;
@@ -710,314 +535,6 @@ void dfs_next_words(
             }
         }
         if (visited_count >= max_visited) break;
-    }
-}
-
-// 普通话合法拼音音节表（按声母顺序排列）
-static const char * const STANDARD_PINYIN_SYLLABLES[] = {
-    "a", "ai", "an", "ang", "ao",
-    "ba", "bai", "ban", "bang", "bao", "bei", "ben", "beng", "bi", "bian", "biao", "bie", "bin", "bing", "bo", "bu",
-    "ca", "cai", "can", "cang", "cao", "ce", "cen", "ceng", "cha", "chai", "chan", "chang", "chao", "che", "chen",
-    "cheng", "chi", "chong", "chou", "chu", "chua", "chuai", "chuan", "chuang", "chui", "chun", "chuo", "ci", "cong", "cou", "cu", "cuan", "cui", "cun", "cuo",
-    "da", "dai", "dan", "dang", "dao", "de", "dei", "den", "deng", "di", "dia", "dian", "diao", "die", "ding", "diu", "dong", "dou", "du", "duan", "dui", "dun", "duo",
-    "e", "ei", "en", "eng", "er",
-    "fa", "fan", "fang", "fei", "fen", "feng", "fiao", "fo", "fou", "fu",
-    "ga", "gai", "gan", "gang", "gao", "ge", "gei", "gen", "geng", "gong", "gou", "gu", "gua", "guai", "guan", "guang", "gui", "gun", "guo",
-    "ha", "hai", "han", "hang", "hao", "he", "hei", "hen", "heng", "hng", "hong", "hou", "hu", "hua", "huai", "huan", "huang", "hui", "hun", "huo",
-    "ji", "jia", "jian", "jiang", "jiao", "jie", "jin", "jing", "jiong", "jiu", "ju", "juan", "jue", "jun",
-    "ka", "kai", "kan", "kang", "kao", "ke", "kei", "ken", "keng", "kong", "kou", "ku", "kua", "kuai", "kuan", "kuang", "kui", "kun", "kuo",
-    "la", "lai", "lan", "lang", "lao", "le", "lei", "leng", "li", "lia", "lian", "liang", "liao", "lie", "lin", "ling", "liu", "lo", "long", "lou", "lu", "luan", "lue", "lun", "luo", "lv", "lve",
-    "ma", "mai", "man", "mang", "mao", "me", "mei", "men", "meng", "mi", "mian", "miao", "mie", "min", "ming", "miu", "mo", "mou", "mu",
-    "na", "nai", "nan", "nang", "nao", "ne", "nei", "nen", "neng", "ni", "nian", "niang", "niao", "nie", "nin", "ning", "niu", "nong", "nou", "nu", "nuan", "nue", "nuo", "nv", "nve",
-    "o", "ou",
-    "pa", "pai", "pan", "pang", "pao", "pei", "pen", "peng", "pi", "pian", "piao", "pie", "pin", "ping", "po", "pou", "pu",
-    "qi", "qia", "qian", "qiang", "qiao", "qie", "qin", "qing", "qiong", "qiu", "qu", "quan", "que", "qun",
-    "ran", "rang", "rao", "re", "ren", "reng", "ri", "rong", "rou", "ru", "rua", "ruan", "rui", "run", "ruo",
-    "sa", "sai", "san", "sang", "sao", "se", "sen", "seng", "sha", "shai", "shan", "shang", "shao", "she", "shei", "shen", "sheng", "shi", "shou", "shu", "shua", "shuai", "shuan", "shuang", "shui", "shun", "shuo", "si", "song", "sou", "su", "suan", "sui", "sun", "suo",
-    "ta", "tai", "tan", "tang", "tao", "te", "tei", "teng", "ti", "tian", "tiao", "tie", "ting", "tong", "tou", "tu", "tuan", "tui", "tun", "tuo",
-    "wa", "wai", "wan", "wang", "wei", "wen", "weng", "wo", "wu",
-    "xi", "xia", "xian", "xiang", "xiao", "xie", "xin", "xing", "xiong", "xiu", "xu", "xuan", "xue", "xun",
-    "ya", "yan", "yang", "yao", "ye", "yi", "yin", "ying", "yo", "yong", "you", "yu", "yuan", "yue", "yun",
-    "za", "zai", "zan", "zang", "zao", "ze", "zei", "zen", "zeng", "zha", "zhai", "zhan", "zhang", "zhao", "zhe", "zhei", "zhen", "zheng", "zhi", "zhong", "zhou", "zhu", "zhua", "zhuai", "zhuan", "zhuang", "zhui", "zhun", "zhuo", "zi", "zong", "zou", "zu", "zuan", "zui", "zun", "zuo"
-};
-static const size_t STANDARD_PINYIN_SYLLABLE_COUNT = sizeof(STANDARD_PINYIN_SYLLABLES) / sizeof(STANDARD_PINYIN_SYLLABLES[0]);
-
-static std::unordered_set<std::string> g_intact_pinyin_set;
-static std::unordered_set<std::string> g_prefix_pinyin_set;
-static std::once_flag g_pinyin_set_init_flag;
-
-static void ensure_pinyin_sets_initialized() {
-    std::call_once(g_pinyin_set_init_flag, []() {
-        g_intact_pinyin_set.reserve(STANDARD_PINYIN_SYLLABLE_COUNT + 32);
-        for (size_t i = 0; i < STANDARD_PINYIN_SYLLABLE_COUNT; ++i) {
-            std::string syl(STANDARD_PINYIN_SYLLABLES[i]);
-            g_intact_pinyin_set.insert(syl);
-            for (size_t len = 1; len <= syl.size(); ++len) {
-                g_prefix_pinyin_set.insert(syl.substr(0, len));
-            }
-        }
-        static const char * const V_VARIANTS[] = {
-            "jv", "jvan", "jve", "jvn",
-            "qv", "qvan", "qve", "qvn",
-            "xv", "xvan", "xve", "xvn",
-            "yv", "yvan", "yve", "yvn"
-        };
-        for (const char *v : V_VARIANTS) {
-            std::string syl(v);
-            g_intact_pinyin_set.insert(syl);
-            for (size_t len = 1; len <= syl.size(); ++len) {
-                g_prefix_pinyin_set.insert(syl.substr(0, len));
-            }
-        }
-    });
-}
-
-static inline bool is_valid_pinyin_prefix(const char *str, size_t len) {
-    if (!str || len == 0 || len > 7) return false;
-    ensure_pinyin_sets_initialized();
-    return g_prefix_pinyin_set.find(std::string(str, len)) != g_prefix_pinyin_set.end();
-}
-
-struct SyllableEdge {
-    size_t end_pos;
-    std::string syllable;
-    bool is_fuzzy;
-    bool is_delimiter;
-};
-
-struct SyllableGraph {
-    std::vector<std::vector<SyllableEdge>> edges;
-};
-
-static SyllableGraph build_syllable_graph(const std::string &pinyin, size_t &out_best_end) {
-    ensure_pinyin_sets_initialized();
-    size_t N = pinyin.size();
-    SyllableGraph graph;
-    graph.edges.resize(N + 1);
-    out_best_end = 0;
-    if (N == 0) return graph;
-
-    for (size_t start = 0; start < N; ++start) {
-        if (pinyin[start] == '\'') {
-            graph.edges[start].push_back({start + 1, "", false, true});
-            continue;
-        }
-        size_t max_len = std::min(static_cast<size_t>(6), N - start);
-        for (size_t l = max_len; l >= 1; --l) {
-            std::string sub = pinyin.substr(start, l);
-            if (sub.find('\'') != std::string::npos) continue;
-            if (g_intact_pinyin_set.find(sub) != g_intact_pinyin_set.end()) {
-                graph.edges[start].push_back({start + l, sub, false, false});
-            }
-        }
-    }
-
-    std::vector<bool> can_reach(N + 1, false);
-    can_reach[0] = true;
-    for (size_t i = 0; i < N; ++i) {
-        if (!can_reach[i]) continue;
-        for (const auto &edge : graph.edges[i]) {
-            if (edge.end_pos <= N) {
-                can_reach[edge.end_pos] = true;
-            }
-        }
-    }
-
-    size_t best_target = 0;
-    for (size_t t = N; t > 0; --t) {
-        if (can_reach[t]) {
-            best_target = t;
-            break;
-        }
-    }
-    out_best_end = best_target;
-    if (best_target == 0) return graph;
-
-    std::vector<bool> reaches_end(best_target + 1, false);
-    reaches_end[best_target] = true;
-
-    for (size_t start = best_target; start-- > 0;) {
-        auto &edge_list = graph.edges[start];
-        edge_list.erase(
-            std::remove_if(edge_list.begin(), edge_list.end(), [&](const SyllableEdge &e) {
-                return e.end_pos > best_target || !reaches_end[e.end_pos];
-            }),
-            edge_list.end()
-        );
-        if (!edge_list.empty()) {
-            reaches_end[start] = true;
-        }
-    }
-
-    return graph;
-}
-
-struct LatticeSpanPath {
-    size_t end_pos;
-    std::string combined_py;
-    size_t syl_count;
-    size_t first_syl_len;
-    int fuzzy_count;
-};
-
-static void collect_lattice_spans(
-    const SyllableGraph &graph,
-    size_t cur_pos,
-    size_t target_end,
-    std::string &cur_py,
-    size_t cur_syls,
-    size_t first_syl_len,
-    int cur_fuzzy,
-    size_t max_syls,
-    std::vector<LatticeSpanPath> &out_paths
-) {
-    if (cur_syls >= max_syls || cur_pos >= target_end) return;
-
-    for (const auto &edge : graph.edges[cur_pos]) {
-        if (edge.end_pos > target_end) continue;
-        if (edge.is_delimiter) {
-            collect_lattice_spans(
-                graph, edge.end_pos, target_end, cur_py,
-                cur_syls, first_syl_len, cur_fuzzy, max_syls, out_paths
-            );
-        } else {
-            size_t old_len = cur_py.size();
-            cur_py += edge.syllable;
-            size_t next_syls = cur_syls + 1;
-            size_t next_first_len = (cur_syls == 0) ? edge.syllable.size() : first_syl_len;
-            int next_fuzzy = cur_fuzzy + (edge.is_fuzzy ? 1 : 0);
-
-            out_paths.push_back({edge.end_pos, cur_py, next_syls, next_first_len, next_fuzzy});
-
-            if (next_syls < max_syls && edge.end_pos < target_end) {
-                collect_lattice_spans(
-                    graph, edge.end_pos, target_end, cur_py,
-                    next_syls, next_first_len, next_fuzzy, max_syls, out_paths
-                );
-            }
-            cur_py.resize(old_len);
-        }
-    }
-}
-
-struct ViterbiWordMatch {
-    std::string word;
-    size_t end_pos;
-    size_t span_syls;
-    size_t first_syl_len;
-    float prior;
-    float fuzzy_penalty;
-};
-
-struct ViterbiState {
-    float score;
-    std::string word;
-    std::string context_window;
-    int parent_idx;
-    size_t parent_pos;
-};
-
-static std::string advance_context_window(const std::string &prev_ctx, const std::string &new_word) {
-    std::string combined = prev_ctx + new_word;
-    std::vector<size_t> char_indices;
-    for (size_t i = 0; i < combined.size(); ++i) {
-        if ((combined[i] & 0xC0) != 0x80) {
-            char_indices.push_back(i);
-        }
-    }
-    if (char_indices.size() <= 4) {
-        return combined;
-    }
-    size_t start_byte = char_indices[char_indices.size() - 4];
-    return combined.substr(start_byte);
-}
-
-struct DictCand {
-    std::string word;
-    uint32_t weight = 0;
-};
-
-// 读取某个拼音键对应的候选块；越界/截断数据一律停止，避免坏词典导致越界读
-static void read_dict_block(const DictLayer &layer, int offset, int max_take,
-                            std::vector<DictCand> &out) {
-    if (!layer.loaded || !layer.data_blob || !layer.data_size) return;
-    if (offset <= 0 || static_cast<size_t>(offset) >= layer.data_size) return;
-    const uint8_t *p = layer.data_blob + offset;
-    const uint8_t *end = layer.data_blob + layer.data_size;
-    if (p >= end) return;
-    uint8_t count = *p++;
-    int take = std::min(static_cast<int>(count), max_take);
-    for (int i = 0; i < take; ++i) {
-        if (p + 5 > end) return;
-        uint32_t wt = 0;
-        std::memcpy(&wt, p, sizeof(wt));
-        p += 4;
-        uint8_t len = *p++;
-        if (p + len > end) return;
-        out.push_back({std::string(reinterpret_cast<const char *>(p), len), wt});
-        p += len;
-    }
-}
-
-static void collect_exact_from_layer(const DictLayer &layer, const std::string &key,
-                                     int max_take, std::vector<DictCand> &out) {
-    if (!layer.loaded) return;
-    int offset = layer.py_trie.exactMatchSearch<int>(key.c_str(), key.length());
-    read_dict_block(layer, offset, max_take, out);
-}
-
-// core 与前缀无关的高权重候选优先；同权重时 core 在前，各自保持块内顺序
-static void merge_layer_exact(const std::string &key, int per_layer_take,
-                              std::vector<DictCand> &out) {
-    std::vector<DictCand> core_hits, ext_hits;
-    collect_exact_from_layer(g_dict_core, key, per_layer_take, core_hits);
-    collect_exact_from_layer(g_dict_ext, key, per_layer_take, ext_hits);
-    size_t i = 0, j = 0;
-    while (i < core_hits.size() || j < ext_hits.size()) {
-        bool take_core;
-        if (i >= core_hits.size()) take_core = false;
-        else if (j >= ext_hits.size()) take_core = true;
-        else take_core = core_hits[i].weight >= ext_hits[j].weight;
-        if (take_core) out.push_back(std::move(core_hits[i++]));
-        else out.push_back(std::move(ext_hits[j++]));
-    }
-}
-
-static void lookup_dict_matches_for_span(
-    const std::string &span_py,
-    size_t expected_char_len,
-    size_t cost_syls,
-    size_t end_pos,
-    size_t first_syl_len,
-    float fuzzy_penalty,
-    int max_take,
-    std::vector<ViterbiWordMatch> &matches
-) {
-    if (!dict_any_loaded() || span_py.empty()) return;
-
-    std::vector<DictCand> hits;
-    merge_layer_exact(span_py, max_take, hits);
-    for (const auto &cand : hits) {
-        if (cand.word.empty()) continue;
-        size_t c_len = utf8_char_length(cand.word.c_str());
-        if (expected_char_len != 0 && c_len != expected_char_len) continue;
-        bool exists = false;
-        for (auto &m : matches) {
-            if (m.word == cand.word && m.end_pos == end_pos) {
-                exists = true;
-                break;
-            }
-        }
-        if (exists) continue;
-        float prior = (cand.weight > 0)
-            ? std::log10(static_cast<float>(cand.weight)) * 1.5f
-            : 0.0f;
-        // 低权重多字生僻词惩罚：防止低频双字词反超常用单字组合
-        if (c_len >= 2 && cand.weight < 80) {
-            prior -= 5.0f;
-        }
-        size_t effective_syls = (cost_syls > 0) ? cost_syls : c_len;
-        matches.push_back({cand.word, end_pos, effective_syls, first_syl_len, prior, fuzzy_penalty});
     }
 }
 
@@ -1086,15 +603,10 @@ static void save_user_memory_locked() {
 
 } // namespace
 
-void init_lm(const char *storage_dir, const char *custom_model_path, const char *custom_dict_path) {
+void init_lm(const char *storage_dir, const char *custom_model_path) {
     {
         std::lock_guard<std::mutex> lm_lock(g_lm_mutex);
-        std::lock_guard<std::mutex> dict_lock(g_dict_mutex);
         load_embedded_model_locked();
-    }
-
-    {
-        std::lock_guard<std::mutex> lm_lock(g_lm_mutex);
         if (custom_model_path && std::strlen(custom_model_path) > 0) {
             if (access(custom_model_path, R_OK) == 0) {
                 load_lm_file_locked(custom_model_path);
@@ -1105,30 +617,6 @@ void init_lm(const char *storage_dir, const char *custom_model_path, const char 
                 load_lm_file_locked(priv_model);
             }
         }
-    }
-
-    {
-        std::lock_guard<std::mutex> dict_lock(g_dict_mutex);
-        // 先关闭免锁快路径，再动 ext 层，避免查询线程看到半初始化的 trie
-        g_dict_is_embedded.store(false, std::memory_order_release);
-        bool ext_found = false;
-        if (custom_dict_path && std::strlen(custom_dict_path) > 0) {
-            if (access(custom_dict_path, R_OK) == 0) {
-                ext_found = load_dict_file_locked(custom_dict_path, g_dict_ext) || ext_found;
-            }
-        }
-        if (!ext_found && storage_dir && std::strlen(storage_dir) > 0) {
-            std::string priv_dict = std::string(storage_dir) + "/xy_dict.bin";
-            if (access(priv_dict.c_str(), R_OK) == 0) {
-                ext_found = load_dict_file_locked(priv_dict, g_dict_ext) || ext_found;
-            }
-        }
-        // 文件被删除/停用时真正卸载扩展层，避免旧数据在本次进程内继续生效
-        if (!ext_found && g_dict_ext.loaded) {
-            unload_dict_layer(g_dict_ext);
-        }
-        // 有外置层时查询必须加锁；纯内置保持旧的免锁路径
-        g_dict_is_embedded.store(!g_dict_ext.loaded, std::memory_order_release);
     }
 
     {
@@ -1280,444 +768,6 @@ bool is_lm_ready() {
     return g_lm_loaded;
 }
 
-static std::string format_dict_count(size_t count) {
-    if (count >= 10000) {
-        char buf[32];
-        std::snprintf(buf, sizeof(buf), "%.1f 万", static_cast<double>(count) / 10000.0);
-        std::string text(buf);
-        size_t dot = text.find(".0 万");
-        if (dot != std::string::npos) text.erase(dot, 2);
-        return text;
-    }
-    return std::to_string(count) + " ";
-}
-
-std::string get_dict_info() {
-    std::lock_guard<std::mutex> lock(g_dict_mutex);
-    std::string info;
-    if (g_dict_core.loaded) {
-        info = "内置只读词库 · " + format_dict_count(g_dict_core.word_count) +
-               "词条 · " + format_dict_count(g_dict_core.py_count) + "拼音键";
-    }
-    if (g_dict_ext.loaded) {
-        if (!info.empty()) info += "\n";
-        info += "外置词库 · " + format_dict_count(g_dict_ext.word_count) +
-                "词条 · " + format_dict_count(g_dict_ext.py_count) + "拼音键";
-    }
-    return info.empty() ? "核心词库未载入" : info;
-}
-
-bool is_dict_ready() {
-    std::lock_guard<std::mutex> lock(g_dict_mutex);
-    return dict_any_loaded();
-}
-
-// ---------------------------------------------------------------------------
-// 前缀检索：用户只敲了 beij 时，exactMatchSearch 一个候选都给不出。
-// 用 traverse 定位前缀节点，再做有界 DFS 收集以该前缀开头的拼音键。
-// ---------------------------------------------------------------------------
-static void dfs_collect_prefix_offsets(
-    const DictLayer &layer,
-    size_t node_pos,
-    std::string &cur_bytes,
-    int &visited,
-    int max_nodes,
-    std::vector<int> &offsets,
-    int max_keys
-) {
-    if (visited >= max_nodes || static_cast<int>(offsets.size()) >= max_keys) return;
-    ++visited;
-
-    const auto *units = static_cast<const Darts::Details::DoubleArrayUnit *>(layer.py_trie.array());
-    auto unit = units[node_pos];
-    if (unit.has_leaf()) {
-        size_t leaf_pos = node_pos ^ unit.offset();
-        if (leaf_pos < layer.py_trie.size()) {
-            int val = units[leaf_pos].value();
-            if (val > 0) offsets.push_back(val);
-        }
-    }
-    if (cur_bytes.size() >= 48) return;  // 拼音键长度上限保护
-
-    for (int b = 0; b < 256; ++b) {
-        size_t next_pos = node_pos ^ unit.offset() ^ static_cast<unsigned int>(b);
-        if (next_pos < layer.py_trie.size() &&
-            units[next_pos].label() == static_cast<unsigned int>(b)) {
-            cur_bytes.push_back(static_cast<char>(b));
-            dfs_collect_prefix_offsets(layer, next_pos, cur_bytes, visited, max_nodes,
-                                       offsets, max_keys);
-            cur_bytes.pop_back();
-            if (visited >= max_nodes || static_cast<int>(offsets.size()) >= max_keys) break;
-        }
-    }
-}
-
-static void collect_prefix_offsets(const DictLayer &layer, const std::string &prefix,
-                                   std::vector<int> &offsets) {
-    if (!layer.loaded) return;
-    size_t node_pos = 0;
-    size_t key_pos = 0;
-    layer.py_trie.traverse(prefix.c_str(), node_pos, key_pos, prefix.size());
-    if (key_pos != prefix.size()) return;
-    std::string cur;
-    int visited = 0;
-    constexpr int MAX_PREFIX_NODES = 4096;
-    constexpr int MAX_PREFIX_KEYS = 2000;
-    dfs_collect_prefix_offsets(layer, node_pos, cur, visited, MAX_PREFIX_NODES,
-                               offsets, MAX_PREFIX_KEYS);
-}
-
-// 前缀检索结果按权重排序；每个匹配键只取前 4 个候选，避免长前缀爆炸
-static void append_prefix_candidates(const std::string &prefix, int max_results,
-                                     const std::unordered_set<std::string> &suppressed,
-                                     std::vector<std::string> &results) {
-    if (prefix.size() < 2 || static_cast<int>(results.size()) >= max_results) return;
-
-    std::vector<DictCand> hits;
-    constexpr int PER_KEY_TAKE = 4;
-    constexpr size_t MAX_HITS = 4096;
-    for (const DictLayer *layer : {&g_dict_core, &g_dict_ext}) {
-        if (!layer->loaded) continue;
-        std::vector<int> offsets;
-        collect_prefix_offsets(*layer, prefix, offsets);
-        for (int off : offsets) {
-            read_dict_block(*layer, off, PER_KEY_TAKE, hits);
-            if (hits.size() >= MAX_HITS) break;
-        }
-        if (hits.size() >= MAX_HITS) break;
-    }
-    std::stable_sort(hits.begin(), hits.end(), [](const DictCand &a, const DictCand &b) {
-        return a.weight > b.weight;
-    });
-    for (const auto &hit : hits) {
-        if (static_cast<int>(results.size()) >= max_results) break;
-        if (hit.word.empty()) continue;
-        if (suppressed.find(hit.word) != suppressed.end()) continue;
-        if (std::find(results.begin(), results.end(), hit.word) != results.end()) continue;
-        results.push_back(hit.word);
-    }
-}
-
-static std::vector<std::string> split_pinyin_into_syllables(const char *pinyin) {
-    std::vector<std::string> syllables;
-    if (!pinyin || !*pinyin) return syllables;
-    ensure_pinyin_sets_initialized();
-
-    std::string norm;
-    norm.reserve(std::strlen(pinyin));
-    for (const char *p = pinyin; *p; ++p) {
-        unsigned char c = static_cast<unsigned char>(*p);
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
-            norm.push_back(static_cast<char>(std::tolower(c)));
-        } else if (c == '\'' || c == ' ' || c == '-') {
-            if (!norm.empty() && norm.back() != '\'') {
-                norm.push_back('\'');
-            }
-        }
-    }
-    while (!norm.empty() && norm.back() == '\'') {
-        norm.pop_back();
-    }
-    if (norm.empty() || norm.size() > 128) return syllables;
-
-    auto split_incomplete_tail = [&](const std::string &rem) {
-        size_t i = 0;
-        while (i < rem.size()) {
-            if (i + 1 < rem.size()) {
-                std::string two = rem.substr(i, 2);
-                if (two == "zh" || two == "ch" || two == "sh") {
-                    syllables.push_back(two);
-                    i += 2;
-                    continue;
-                }
-            }
-            syllables.push_back(rem.substr(i, 1));
-            i += 1;
-        }
-    };
-
-    size_t seg_start = 0;
-    while (seg_start < norm.size()) {
-        size_t apo = norm.find('\'', seg_start);
-        std::string part = (apo == std::string::npos)
-            ? norm.substr(seg_start)
-            : norm.substr(seg_start, apo - seg_start);
-        seg_start = (apo == std::string::npos) ? norm.size() : (apo + 1);
-        if (part.empty()) continue;
-
-        if (g_intact_pinyin_set.find(part) != g_intact_pinyin_set.end()) {
-            syllables.push_back(part);
-            continue;
-        }
-
-        size_t best_end = 0;
-        SyllableGraph graph = build_syllable_graph(part, best_end);
-        if (best_end > 0) {
-            size_t M = best_end;
-            std::vector<size_t> min_hops(M + 1, M + 1);
-            std::vector<size_t> next_hop(M + 1, M);
-            std::vector<std::string> hop_syl(M + 1);
-            min_hops[M] = 0;
-            for (size_t pos = M; pos-- > 0;) {
-                for (const auto &edge : graph.edges[pos]) {
-                    if (edge.is_delimiter || edge.end_pos > M) continue;
-                    if (min_hops[edge.end_pos] + 1 < min_hops[pos]) {
-                        min_hops[pos] = min_hops[edge.end_pos] + 1;
-                        next_hop[pos] = edge.end_pos;
-                        hop_syl[pos] = edge.syllable;
-                    }
-                }
-            }
-            size_t cur = 0;
-            while (cur < M && min_hops[cur] <= M && !hop_syl[cur].empty()) {
-                syllables.push_back(hop_syl[cur]);
-                cur = next_hop[cur];
-            }
-        }
-        if (best_end < part.size()) {
-            split_incomplete_tail(part.substr(best_end));
-        }
-    }
-    return syllables;
-}
-
-static void collect_span_candidates(
-    const std::vector<std::string> &syllables,
-    size_t start_idx,
-    size_t count,
-    int max_take,
-    std::vector<DictCand> &out
-) {
-    if (count == 0 || start_idx + count > syllables.size()) return;
-    std::string key;
-    for (size_t i = 0; i < count; ++i) {
-        key += syllables[start_idx + i];
-    }
-
-    std::vector<DictCand> raw_hits;
-    merge_layer_exact(key, max_take * 2, raw_hits);
-    std::unordered_set<std::string> seen;
-    for (const auto &h : raw_hits) {
-        if (h.word.empty() || utf8_char_length(h.word.c_str()) != count) continue;
-        if (seen.insert(h.word).second) {
-            out.push_back(h);
-            if (static_cast<int>(out.size()) >= max_take) return;
-        }
-    }
-
-    const std::string &last_syl = syllables[start_idx + count - 1];
-    bool last_is_intact = (g_intact_pinyin_set.find(last_syl) != g_intact_pinyin_set.end());
-    if (count == 1 && (!last_is_intact || out.empty())) {
-        std::vector<DictCand> sub_hits;
-        for (size_t i = 0; i < STANDARD_PINYIN_SYLLABLE_COUNT; ++i) {
-            const char *syl = STANDARD_PINYIN_SYLLABLES[i];
-            if (std::strncmp(syl, last_syl.c_str(), last_syl.size()) == 0) {
-                merge_layer_exact(syl, 4, sub_hits);
-            }
-        }
-        std::stable_sort(sub_hits.begin(), sub_hits.end(), [](const DictCand &a, const DictCand &b) {
-            return a.weight > b.weight;
-        });
-        for (const auto &h : sub_hits) {
-            if (h.word.empty() || utf8_char_length(h.word.c_str()) != 1) continue;
-            if (seen.insert(h.word).second) {
-                out.push_back(h);
-                if (static_cast<int>(out.size()) >= max_take) break;
-            }
-        }
-    } else if (count == 2 && (!last_is_intact || out.empty())) {
-        const std::string &first_syl = syllables[start_idx];
-        if (g_intact_pinyin_set.find(first_syl) != g_intact_pinyin_set.end()) {
-            std::vector<DictCand> sub_hits;
-            for (size_t i = 0; i < STANDARD_PINYIN_SYLLABLE_COUNT; ++i) {
-                const char *syl = STANDARD_PINYIN_SYLLABLES[i];
-                if (std::strncmp(syl, last_syl.c_str(), last_syl.size()) == 0) {
-                    merge_layer_exact(first_syl + syl, 4, sub_hits);
-                }
-            }
-            std::stable_sort(sub_hits.begin(), sub_hits.end(), [](const DictCand &a, const DictCand &b) {
-                return a.weight > b.weight;
-            });
-            for (const auto &h : sub_hits) {
-                if (h.word.empty() || utf8_char_length(h.word.c_str()) != 2) continue;
-                if (seen.insert(h.word).second) {
-                    out.push_back(h);
-                    if (static_cast<int>(out.size()) >= max_take) break;
-                }
-            }
-        }
-    }
-}
-
-// 按音节前缀跨度（k -> k-1 -> ... -> 1）从词典召回真实词条与单字，绝不生造同音假词
-static void append_real_prefix_span_candidates(
-    const std::vector<std::string> &syllables,
-    int max_results,
-    const std::unordered_set<std::string> &suppressed,
-    std::vector<std::string> &results
-) {
-    size_t k = syllables.size();
-    if (k == 0 || k > 24 || static_cast<int>(results.size()) >= max_results) return;
-
-    for (size_t m = k; m >= 1; --m) {
-        std::vector<DictCand> span_hits;
-        collect_span_candidates(syllables, 0, m, max_results, span_hits);
-        for (const auto &h : span_hits) {
-            if (static_cast<int>(results.size()) >= max_results) return;
-            if (h.word.empty()) continue;
-            if (suppressed.find(h.word) != suppressed.end()) continue;
-            if (std::find(results.begin(), results.end(), h.word) != results.end()) continue;
-            results.push_back(h.word);
-        }
-    }
-}
-
-// 校验候选词/自学习词条与当前全拼编码是否匹配，防止上屏残影导致类似 "ni" -> "写" 的错配词污染首屏
-static bool is_learned_word_valid_for_pinyin(const char *raw_pinyin, const std::string &word) {
-    if (!g_quanpin_mode.load(std::memory_order_relaxed) || !g_dict_core.loaded) return true;
-    if (!raw_pinyin || !*raw_pinyin || word.empty()) return true;
-    if (!text_contains_chinese(word)) return true;
-
-    std::vector<std::string> chars;
-    const char *p = word.data();
-    const char *end = p + word.size();
-    while (p < end) {
-        const char *c_start = p;
-        uint32_t cp = next_utf8_codepoint(p, end);
-        bool is_han = (cp >= 0x4E00 && cp <= 0x9FFF) ||
-                      (cp >= 0x3400 && cp <= 0x4DBF) ||
-                      (cp >= 0x20000 && cp <= 0x2A6DF);
-        if (!is_han) return true;
-        chars.emplace_back(c_start, static_cast<size_t>(p - c_start));
-    }
-    if (chars.empty()) return true;
-
-    std::vector<std::string> syllables = split_pinyin_into_syllables(raw_pinyin);
-    if (syllables.empty()) return true;
-    size_t check_len = std::min(chars.size(), syllables.size());
-    if (check_len == 0) return true;
-
-    std::string span_py;
-    std::string prefix_word;
-    for (size_t i = 0; i < check_len; ++i) {
-        span_py += syllables[i];
-        prefix_word += chars[i];
-    }
-    if (!span_py.empty()) {
-        std::vector<DictCand> whole_hits;
-        collect_exact_from_layer(g_dict_core, span_py, 128, whole_hits);
-        for (const auto &h : whole_hits) {
-            if (h.word == prefix_word) return true;
-        }
-    }
-
-    for (size_t i = 0; i < check_len; ++i) {
-        const std::string &ch = chars[i];
-        int char_wt = g_dict_core.word_trie.exactMatchSearch<int>(ch.c_str(), ch.size());
-        if (char_wt <= 0) continue;
-
-        const std::string &syl = syllables[i];
-        std::vector<DictCand> char_hits;
-        collect_exact_from_layer(g_dict_core, syl, 255, char_hits);
-        if (g_intact_pinyin_set.find(syl) == g_intact_pinyin_set.end()) {
-            for (size_t s_idx = 0; s_idx < STANDARD_PINYIN_SYLLABLE_COUNT; ++s_idx) {
-                const char *std_syl = STANDARD_PINYIN_SYLLABLES[s_idx];
-                if (std::strncmp(std_syl, syl.c_str(), syl.size()) == 0) {
-                    collect_exact_from_layer(g_dict_core, std_syl, 64, char_hits);
-                }
-            }
-        }
-        bool matched = false;
-        for (const auto &h : char_hits) {
-            if (h.word == ch) {
-                matched = true;
-                break;
-            }
-        }
-        if (!matched && i + 1 < check_len) {
-            std::vector<DictCand> bi_hits;
-            collect_exact_from_layer(g_dict_core, syllables[i] + syllables[i + 1], 64, bi_hits);
-            std::string bi_word = chars[i] + chars[i + 1];
-            for (const auto &h : bi_hits) {
-                if (h.word == bi_word) {
-                    matched = true;
-                    break;
-                }
-            }
-        }
-        if (!matched && i > 0) {
-            std::vector<DictCand> bi_hits;
-            collect_exact_from_layer(g_dict_core, syllables[i - 1] + syllables[i], 64, bi_hits);
-            std::string bi_word = chars[i - 1] + chars[i];
-            for (const auto &h : bi_hits) {
-                if (h.word == bi_word) {
-                    matched = true;
-                    break;
-                }
-            }
-        }
-        if (!matched) return false;
-    }
-    return true;
-}
-
-std::vector<std::string> query_dict_pinyin(const char *pinyin, int max_results) {
-    std::vector<std::string> results;
-    if (!pinyin || max_results <= 0) return results;
-
-    std::string py_clean = clean_pinyin_string(pinyin);
-    if (py_clean.empty()) return results;
-
-    std::unordered_set<std::string> suppressed_snapshot;
-    {
-        std::lock_guard<std::mutex> mem_lock(g_user_mem_mutex);
-        for (const auto &kv : g_suppressed_words) {
-            suppressed_snapshot.insert(kv.first);
-        }
-    }
-
-    std::unique_lock<std::mutex> lock(g_dict_mutex, std::defer_lock);
-    if (!g_dict_is_embedded.load(std::memory_order_relaxed)) {
-        lock.lock();
-    }
-    if (!dict_any_loaded()) return results;
-
-    std::vector<std::string> syllables = split_pinyin_into_syllables(pinyin);
-    size_t k = syllables.size();
-    bool quanpin = g_quanpin_mode.load(std::memory_order_relaxed);
-
-    auto fetch_by_key = [&](const std::string &key) {
-        std::vector<DictCand> hits;
-        merge_layer_exact(key, max_results * 2, hits);
-        for (const auto &hit : hits) {
-            if (static_cast<int>(results.size()) >= max_results) break;
-            if (hit.word.empty()) continue;
-            // 单音节全拼（如 "wo"）剔除首字母简拼重码的 2 字词（如 "玩偶"、"我哦"）
-            if (quanpin && k == 1 && utf8_char_length(hit.word.c_str()) > 1) continue;
-            if (suppressed_snapshot.find(hit.word) != suppressed_snapshot.end()) continue;
-            if (std::find(results.begin(), results.end(), hit.word) != results.end()) continue;
-            results.push_back(hit.word);
-        }
-    };
-
-    fetch_by_key(py_clean);
-
-    // 整键精确匹配不足时，按前缀音节跨度（k -> k-1 -> ... -> 1）召回真实词典词条与单字
-    if (static_cast<int>(results.size()) < max_results && k > 0) {
-        append_real_prefix_span_candidates(syllables, max_results, suppressed_snapshot, results);
-    }
-
-    // 仅当末尾音节未完整或结果为空时才用前缀检索兜底（避免完整音节误召回更长拼音的词）
-    bool last_is_intact = !syllables.empty() &&
-        (g_intact_pinyin_set.find(syllables.back()) != g_intact_pinyin_set.end());
-    if (static_cast<int>(results.size()) < max_results && py_clean.size() >= 2 &&
-        (!last_is_intact || results.empty())) {
-        append_prefix_candidates(py_clean, max_results, suppressed_snapshot, results);
-    }
-
-    return results;
-}
-
 std::vector<std::string> query_user_candidates(const char *code, const char *context, int max_results) {
     std::vector<std::string> results;
     if (max_results <= 0) return results;
@@ -1749,10 +799,6 @@ std::vector<std::string> query_user_candidates(const char *code, const char *con
         if (it != g_user_pinyin_memory.end()) {
             for (const auto &entry : it->second) {
                 if (g_suppressed_words.find(entry.word) != g_suppressed_words.end()) continue;
-                if (entry.frequency < CUSTOM_PHRASE_BASE_FREQ &&
-                    !is_learned_word_valid_for_pinyin(code, entry.word)) {
-                    continue;
-                }
                 int64_t ts = (entry.last_used_timestamp > 0) ? entry.last_used_timestamp : now;
                 double days = std::max(0.0, static_cast<double>(now - ts) / (1000.0 * 86400.0));
                 float half_life = (entry.frequency >= CUSTOM_PHRASE_BASE_FREQ)
@@ -1818,223 +864,8 @@ std::vector<std::string> query_user_candidates(const char *code, const char *con
     return results;
 }
 
-void set_quanpin_mode(bool enabled) {
-    g_quanpin_mode.store(enabled, std::memory_order_relaxed);
-}
-
-
 void set_long_phrase_aggressive(bool aggressive) {
     g_aggressive_long_phrase.store(aggressive, std::memory_order_relaxed);
-}
-
-
-
-
-std::string decode_pinyin_sentence(const char *context, const char *pinyin) {
-    if (!pinyin || !*pinyin) return "";
-
-    std::string py_clean;
-    py_clean.reserve(std::strlen(pinyin));
-    for (const char *p = pinyin; *p; ++p) {
-        if ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || *p == '\'') {
-            py_clean.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
-        }
-    }
-    if (py_clean.empty()) return "";
-    // 限制输入长度，避免大量分隔符导致格图递归过深
-    if (py_clean.size() > 256) return "";
-
-    std::string py_no_apos = clean_pinyin_string(py_clean.c_str());
-    {
-        std::lock_guard<std::mutex> mem_lock(g_user_mem_mutex);
-        if (!py_no_apos.empty()) {
-            auto it = g_user_pinyin_memory.find(py_no_apos);
-            if (it != g_user_pinyin_memory.end()) {
-                for (const auto &entry : it->second) {
-                    if (entry.frequency >= CUSTOM_PHRASE_BASE_FREQ &&
-                        g_suppressed_words.find(entry.word) == g_suppressed_words.end()) {
-                        return entry.word;
-                    }
-                }
-            }
-        }
-    }
-
-    std::unique_lock<std::mutex> lm_lock(g_lm_mutex, std::defer_lock);
-    std::unique_lock<std::mutex> dict_lock(g_dict_mutex, std::defer_lock);
-    if (!g_lm_is_embedded.load(std::memory_order_relaxed)) lm_lock.lock();
-    if (!g_dict_is_embedded.load(std::memory_order_relaxed)) dict_lock.lock();
-
-    if (py_clean.find('\'') == std::string::npos && !py_no_apos.empty()) {
-        std::vector<ViterbiWordMatch> exact_whole;
-        lookup_dict_matches_for_span(py_no_apos, 0, 0, py_no_apos.size(), py_no_apos.size(), 0.0f, 4, exact_whole);
-        size_t probe_end = 0;
-        build_syllable_graph(py_clean, probe_end);
-        if (probe_end < py_clean.size() && !exact_whole.empty()) {
-            return exact_whole.front().word;
-        }
-    }
-
-    size_t best_end = 0;
-    SyllableGraph graph = build_syllable_graph(py_clean, best_end);
-    if (best_end == 0) {
-        return "";
-    }
-
-    std::string trailing_prefix;
-    if (best_end < py_clean.size()) {
-        std::string rem = py_clean.substr(best_end);
-        while (!rem.empty() && rem.front() == '\'') rem.erase(rem.begin());
-        if (!rem.empty() && is_valid_pinyin_prefix(rem.data(), rem.size())) {
-            trailing_prefix = rem;
-        }
-    }
-
-    std::string ctx_str(context ? context : "");
-    std::vector<std::string> init_tails = extract_context_tails(ctx_str, 3);
-    std::string init_ctx_window = init_tails.empty() ? "" : init_tails.front();
-
-    std::vector<std::vector<ViterbiState>> dp(best_end + 1);
-    dp[0].push_back({0.0f, init_ctx_window, init_ctx_window, -1, 0});
-
-    constexpr size_t BEAM_WIDTH = 16;
-    const bool aggressive = g_aggressive_long_phrase.load(std::memory_order_relaxed);
-    const float WORD_PENALTY = aggressive ? -12.0f : -10.0f;
-    const float SYLLABLE_PENALTY = -8.0f;
-
-    std::string scratch_py;
-    scratch_py.reserve(32);
-
-    for (size_t pos = 0; pos < best_end; ++pos) {
-        if (dp[pos].empty()) continue;
-
-        if (py_clean[pos] == '\'') {
-            for (size_t h_idx = 0; h_idx < dp[pos].size(); ++h_idx) {
-                const auto &st = dp[pos][h_idx];
-                dp[pos + 1].push_back({st.score, "", st.context_window, static_cast<int>(h_idx), pos});
-            }
-            continue;
-        }
-
-        std::vector<LatticeSpanPath> span_paths;
-        scratch_py.clear();
-        collect_lattice_spans(graph, pos, best_end, scratch_py, 0, 0, 0, 5, span_paths);
-        if (span_paths.empty()) continue;
-
-        std::vector<ViterbiWordMatch> matches;
-        matches.reserve(24);
-
-        for (const auto &sp : span_paths) {
-            float fz_pen = static_cast<float>(sp.fuzzy_count) * (-0.8f);
-            lookup_dict_matches_for_span(
-                sp.combined_py, sp.syl_count, sp.syl_count, sp.end_pos, sp.first_syl_len, fz_pen, 8, matches
-            );
-
-            if (sp.end_pos == best_end && !trailing_prefix.empty()) {
-                size_t sub_count = 0;
-                for (size_t s_idx = 0; s_idx < STANDARD_PINYIN_SYLLABLE_COUNT && sub_count < 6; ++s_idx) {
-                    const char *syl = STANDARD_PINYIN_SYLLABLES[s_idx];
-                    if (std::strncmp(syl, trailing_prefix.c_str(), trailing_prefix.size()) == 0) {
-                        std::string mixed_py = sp.combined_py + syl;
-                        size_t prev_size = matches.size();
-                        lookup_dict_matches_for_span(
-                            mixed_py, sp.syl_count + 1, sp.syl_count, sp.end_pos, sp.first_syl_len, fz_pen + 1.0f, 2, matches
-                        );
-                        if (matches.size() > prev_size) {
-                            ++sub_count;
-                        }
-                    }
-                }
-            }
-        }
-
-        if (matches.empty()) {
-            const auto &first_sp = span_paths.front();
-            matches.push_back({first_sp.combined_py, first_sp.end_pos, 1, first_sp.first_syl_len, -15.0f, 0.0f});
-        }
-
-        std::vector<std::vector<PrecomputedTail>> state_lm_tails(dp[pos].size());
-        if (g_lm_loaded) {
-            for (size_t h_idx = 0; h_idx < dp[pos].size(); ++h_idx) {
-                if (!dp[pos][h_idx].context_window.empty()) {
-                    auto tails = extract_context_tails(dp[pos][h_idx].context_window, 3);
-                    state_lm_tails[h_idx] = prepare_lm_tails(tails);
-                }
-            }
-        }
-
-        for (const auto &match : matches) {
-            size_t next_pos = match.end_pos;
-            if (next_pos > best_end) continue;
-
-            float structure_score = WORD_PENALTY +
-                                    static_cast<float>(match.span_syls) * SYLLABLE_PENALTY -
-                                    static_cast<float>(match.first_syl_len) * 0.05f +
-                                    match.fuzzy_penalty;
-
-            for (size_t h_idx = 0; h_idx < dp[pos].size(); ++h_idx) {
-                const auto &parent = dp[pos][h_idx];
-                float lm_score = 0.0f;
-                if (g_lm_loaded && !state_lm_tails[h_idx].empty()) {
-                    lm_score = query_lm_ngram_prepared(state_lm_tails[h_idx], match.word);
-                }
-                float total_score = parent.score + lm_score + match.prior + structure_score;
-                std::string next_ctx = advance_context_window(parent.context_window, match.word);
-                dp[next_pos].push_back({total_score, match.word, std::move(next_ctx), static_cast<int>(h_idx), pos});
-            }
-
-            if (dp[next_pos].size() > BEAM_WIDTH * 2) {
-                std::partial_sort(
-                    dp[next_pos].begin(),
-                    dp[next_pos].begin() + BEAM_WIDTH,
-                    dp[next_pos].end(),
-                    [](const ViterbiState &a, const ViterbiState &b) { return a.score > b.score; }
-                );
-                dp[next_pos].resize(BEAM_WIDTH);
-            }
-        }
-    }
-
-    size_t target_pos = best_end;
-    while (target_pos > 0 && dp[target_pos].empty()) {
-        --target_pos;
-    }
-    if (target_pos == 0 || dp[target_pos].empty()) {
-        return "";
-    }
-
-    size_t best_idx = 0;
-    float max_s = dp[target_pos][0].score;
-    for (size_t i = 1; i < dp[target_pos].size(); ++i) {
-        if (dp[target_pos][i].score > max_s) {
-            max_s = dp[target_pos][i].score;
-            best_idx = i;
-        }
-    }
-
-    std::vector<std::string> path_words;
-    size_t curr_pos = target_pos;
-    int curr_idx = static_cast<int>(best_idx);
-    while (curr_pos > 0 && curr_idx >= 0 && curr_idx < static_cast<int>(dp[curr_pos].size())) {
-        const auto &st = dp[curr_pos][curr_idx];
-        path_words.push_back(st.word);
-        curr_pos = st.parent_pos;
-        curr_idx = st.parent_idx;
-    }
-    std::reverse(path_words.begin(), path_words.end());
-
-    std::string sentence;
-    for (const auto &w : path_words) {
-        sentence += w;
-    }
-
-    for (char c : sentence) {
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
-            return "";
-        }
-    }
-
-    return sentence;
 }
 
 void sync_user_memory() {
@@ -2583,10 +1414,6 @@ void rerank_candidates(
                     std::string cand(candidates[i]);
                     for (const auto &entry : it->second) {
                         if (entry.word == cand) {
-                            if (entry.frequency < CUSTOM_PHRASE_BASE_FREQ &&
-                                !is_learned_word_valid_for_pinyin(pinyin, cand)) {
-                                continue;
-                            }
                             int64_t ts = (entry.last_used_timestamp > 0) ? entry.last_used_timestamp : now;
                             double days = std::max(0.0, static_cast<double>(now - ts) / (1000.0 * 86400.0));
                             float half_life = (entry.frequency >= CUSTOM_PHRASE_BASE_FREQ)
@@ -2609,9 +1436,6 @@ void rerank_candidates(
             for (int i = 0; i < count; ++i) {
                 if (!candidates[i] || is_suppressed[i]) continue;
                 std::string cand(candidates[i]);
-                if (!clean_py.empty() && !is_learned_word_valid_for_pinyin(pinyin, cand)) {
-                    continue;
-                }
                 float best_user_score = 0.0f;
                 int best_freq = 0;
                 for (const auto &tail : tails) {
@@ -2647,10 +1471,6 @@ void rerank_candidates(
     if (is_user_learned) {
         for (int i = 0; i < count; ++i) {
             if (is_user_learned[i] && !is_suppressed[i]) {
-                if (!clean_py.empty() && candidates[i] &&
-                    !is_learned_word_valid_for_pinyin(pinyin, candidates[i])) {
-                    continue;
-                }
                 scores[i].score += 15.0f;
                 has_boost = true;
                 boosted[i] = true;
@@ -2676,31 +1496,6 @@ void rerank_candidates(
                             has_boost = true;
                             boosted[i] = true;
                         }
-                    }
-                }
-            }
-        }
-    }
-
-    {
-        std::unique_lock<std::mutex> lock(g_dict_mutex, std::defer_lock);
-        if (!g_dict_is_embedded.load(std::memory_order_relaxed)) lock.lock();
-        if (dict_any_loaded()) {
-            for (int i = 0; i < count; ++i) {
-                if (candidates[i] && !is_suppressed[i]) {
-                    if (!clean_py.empty() && !user_prioritized[i] &&
-                        !is_learned_word_valid_for_pinyin(pinyin, candidates[i])) {
-                        scores[i].score -= 25.0f;
-                        is_suppressed[i] = true;
-                        has_boost = true;
-                        if (i == 0) first_is_suppressed = true;
-                        continue;
-                    }
-                    float s = query_dict_word_prior(candidates[i]);
-                    if (s > 0.0f) {
-                        scores[i].score += s;
-                        has_boost = true;
-                        boosted[i] = true;
                     }
                 }
             }
@@ -2734,24 +1529,10 @@ void rerank_candidates(
             }
         }
 
-        const bool quanpin_mode = g_quanpin_mode.load(std::memory_order_relaxed);
         float flip_gate_delta = 1.20f;
-
-        if (quanpin_mode && !clean_py.empty()) {
-            if (clean_py.length() <= 3) {
-                flip_gate_delta = 2.50f;
-            } else if (clean_py.length() >= 6 && scores[best_idx].char_length >= 3 &&
-                       scores[best_idx].char_length > scores[0].char_length) {
-                flip_gate_delta = 0.60f;
-            } else if (scores[0].char_length >= 2 && scores[best_idx].char_length == scores[0].char_length &&
-                       lm_scores[best_idx] == 0.0f && !user_prioritized[best_idx]) {
-                flip_gate_delta = 2.20f;
-            }
-        } else {
-            if (scores[0].char_length >= 2 && scores[best_idx].char_length == scores[0].char_length &&
-                lm_scores[best_idx] == 0.0f && !user_prioritized[best_idx]) {
-                flip_gate_delta = 2.20f;
-            }
+        if (scores[0].char_length >= 2 && scores[best_idx].char_length == scores[0].char_length &&
+            lm_scores[best_idx] == 0.0f && !user_prioritized[best_idx]) {
+            flip_gate_delta = 2.20f;
         }
 
         bool is_user_chosen = (best_idx != 0 && user_prioritized[best_idx]);
@@ -2760,33 +1541,15 @@ void rerank_candidates(
         bool is_short_truncation = false;
         if (!first_is_suppressed && !allow_short_override && best_idx != 0 &&
             scores[best_idx].char_length < scores[0].char_length) {
-            if (scores[0].char_length >= 4) {
-                is_short_truncation = true;
-            } else if (quanpin_mode && !clean_py.empty() && clean_py.length() >= 2 && scores[0].char_length >= 2) {
-                is_short_truncation = true;
-            } else if (!quanpin_mode && scores[0].char_length >= 2 && scores[best_idx].char_length == 1) {
+            if (scores[0].char_length >= 4 || (scores[0].char_length >= 2 && scores[best_idx].char_length == 1)) {
                 is_short_truncation = true;
             }
         }
-
-        const size_t active_syl_count = (quanpin_mode && !clean_py.empty())
-            ? split_pinyin_into_syllables(pinyin).size()
-            : 0;
 
         auto cand_cmp = [&](const LmCandidateScore &a, const LmCandidateScore &b) {
             bool a_sup = is_suppressed[a.original_index];
             bool b_sup = is_suppressed[b.original_index];
             if (a_sup != b_sup) return !a_sup;
-
-            bool a_strong_user = user_prioritized[a.original_index] && user_max_freq[a.original_index] >= 2;
-            bool b_strong_user = user_prioritized[b.original_index] && user_max_freq[b.original_index] >= 2;
-            if (!a_strong_user && !b_strong_user && quanpin_mode && active_syl_count >= 2) {
-                size_t eff_a = std::min(a.char_length, active_syl_count);
-                size_t eff_b = std::min(b.char_length, active_syl_count);
-                if (eff_a != eff_b) {
-                    return eff_a > eff_b;
-                }
-            }
             return a.score > b.score;
         };
 
@@ -2907,7 +1670,6 @@ void record_user_commit(const char *pinyin, const char *prev_context, const char
 
     std::string clean_py = clean_pinyin_string(pinyin);
     if (!clean_py.empty()) {
-        bool valid_for_py = is_learned_word_valid_for_pinyin(pinyin, word);
         auto it_py = g_user_pinyin_memory.find(clean_py);
         bool py_found = false;
         if (it_py != g_user_pinyin_memory.end()) {
@@ -2916,7 +1678,7 @@ void record_user_commit(const char *pinyin, const char *prev_context, const char
                     if (entry.frequency >= CUSTOM_PHRASE_BASE_FREQ) {
                         is_custom_commit = true;
                         entry.last_used_timestamp = now;
-                    } else if (valid_for_py) {
+                    } else {
                         entry.frequency++;
                         entry.last_used_timestamp = now;
                     }
@@ -2925,7 +1687,7 @@ void record_user_commit(const char *pinyin, const char *prev_context, const char
                 }
             }
         }
-        if (!py_found && valid_for_py) {
+        if (!py_found) {
             auto &py_list = g_user_pinyin_memory[clean_py];
             if (py_list.size() >= MAX_RECORD_BUCKET_ENTRIES) {
                 auto min_it = std::min_element(py_list.begin(), py_list.end(), [](const UserMemoryEntry &a, const UserMemoryEntry &b) {

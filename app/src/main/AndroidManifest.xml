@@ -6,7 +6,7 @@
         android:name="com.keyscafe.unlock.permission.INTERNAL"
         android:protectionLevel="signature" />
     <uses-permission android:name="com.keyscafe.unlock.permission.INTERNAL" />
-    <!-- 仅用于访问 GitHub Release 检查版本更新，不涉及任何输入数据 -->
+    <!-- 用于访问 GitHub Release 检查版本更新，以及在启用豆包流式语音时连接语音识别服务 -->
     <uses-permission android:name="android.permission.INTERNET" />
 
     <application

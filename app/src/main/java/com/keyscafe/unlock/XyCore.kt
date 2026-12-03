@@ -69,22 +69,13 @@ object XyCore {
     private external fun nativeParseOtp(text: String): String?
 
     @JvmStatic
-    private external fun nativeLmInit(storageDir: String?, customModelPath: String?, customDictPath: String?)
+    private external fun nativeLmInit(storageDir: String?, customModelPath: String?)
 
     @JvmStatic
     private external fun nativeLmIsReady(): Boolean
 
     @JvmStatic
     private external fun nativeLmGetInfo(): String?
-
-    @JvmStatic
-    private external fun nativeDictIsReady(): Boolean
-
-    @JvmStatic
-    private external fun nativeDictGetInfo(): String?
-
-    @JvmStatic
-    private external fun nativeDictQueryPinyin(pinyin: String, maxCount: Int): Array<String>?
 
     @JvmStatic
     private external fun nativeLmRerank(
@@ -113,13 +104,7 @@ object XyCore {
     private external fun nativeLmSync()
 
     @JvmStatic
-    private external fun nativeLmDecodeSentence(context: String?, pinyin: String): String?
-
-    @JvmStatic
     private external fun nativeCheckSecurityStatus(): Int
-
-    @JvmStatic
-    private external fun nativeLmSetQuanpinMode(enabled: Boolean)
 
     @JvmStatic
     private external fun nativeLmQueryUserCandidates(code: String?, context: String?, maxCount: Int): Array<String>?
@@ -170,19 +155,12 @@ object XyCore {
 
     fun parseOtp(text: String): String? = nativeParseOtp(text)
 
-    fun lmInit(storageDir: String?, customModelPath: String? = null, customDictPath: String? = null) =
-        runCatching { nativeLmInit(storageDir, customModelPath, customDictPath) }
+    fun lmInit(storageDir: String?, customModelPath: String? = null) =
+        runCatching { nativeLmInit(storageDir, customModelPath) }
 
     fun isLmReady(): Boolean = runCatching { nativeLmIsReady() }.getOrDefault(false)
 
     fun getLmInfo(): String = runCatching { nativeLmGetInfo() }.getOrNull() ?: ""
-
-    fun isDictReady(): Boolean = runCatching { nativeDictIsReady() }.getOrDefault(false)
-
-    fun getDictInfo(): String = runCatching { nativeDictGetInfo() }.getOrNull() ?: ""
-
-    fun dictQueryPinyin(pinyin: String, maxCount: Int = 3): List<String> =
-        runCatching { nativeDictQueryPinyin(pinyin, maxCount)?.toList() }.getOrNull() ?: emptyList()
 
     fun lmRerank(
         pinyin: String?,
@@ -214,9 +192,6 @@ object XyCore {
 
     fun lmSetLongPhraseAggressive(aggressive: Boolean) =
         runCatching { nativeLmSetLongPhraseAggressive(aggressive) }
-
-    fun lmSetQuanpinMode(enabled: Boolean) =
-        runCatching { nativeLmSetQuanpinMode(enabled) }
 
     fun lmQueryUserCandidates(code: String?, context: String?, maxCount: Int = 3): List<String> =
         runCatching { nativeLmQueryUserCandidates(code, context, maxCount)?.toList() }.getOrNull() ?: emptyList()
@@ -269,7 +244,4 @@ object XyCore {
     }
 
     fun lmSync() = runCatching { nativeLmSync() }
-
-    fun lmDecodeSentence(context: String?, pinyin: String): String? =
-        runCatching { nativeLmDecodeSentence(context, pinyin) }.getOrNull()
 }

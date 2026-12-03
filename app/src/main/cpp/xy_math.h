@@ -2,7 +2,6 @@
 #define XY_MATH_H
 
 #include <string>
-#include <vector>
 #include <optional>
 
 namespace xy {
@@ -21,8 +20,6 @@ std::optional<MathResult> evaluate(
     bool enableRmb = true,
     bool enableRadix = true
 );
-
-std::string toChineseCurrency(double amount);
 
 } // namespace xy
 

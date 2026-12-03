@@ -35,65 +35,6 @@ class LmEnhancerTest {
     }
 
     @Test
-    fun test02_coreDictIntegrity() {
-        assertTrue("核心词库必须就绪", XyCore.isDictReady())
-        val info = XyCore.getDictInfo()
-        assertNotNull(info)
-        assertTrue("信息需包含词条", info.contains("词条"))
-        assertTrue("信息需包含拼音键", info.contains("拼音键"))
-        println("[OK] 核心词库状态: $info")
-    }
-
-    @Test
-    fun test03_fullPinyinVocabulary() {
-        val testCases = mapOf(
-            "nihao" to "你好",
-            "chifan" to "吃饭",
-            "daima" to "代码",
-            "gongzuo" to "工作",
-            "ceshi" to "测试",
-            "xiyu" to "西域",
-            "shouji" to "手机",
-            "tianqi" to "天气"
-        )
-        for ((py, expectedWord) in testCases) {
-            val candidates = XyCore.dictQueryPinyin(py, 5)
-            assertTrue("拼音 [$py] 必须包含词条 [$expectedWord]，实际返回: $candidates", candidates.contains(expectedWord))
-        }
-        println("[OK] 拼音全拼 8 组高频词条全量验证通过")
-    }
-
-    @Test
-    fun test04_acronymMatrix() {
-        val acronymCases = mapOf(
-            "srkl" to "生日快乐",
-            "xswl" to "笑死我了",
-            "zqsg" to "真情实感",
-            "bdjw" to "不懂就问",
-            "plmm" to "漂亮妹妹",
-            "dbq" to "对不起",
-            "tql" to "太强了"
-        )
-        for ((acronym, expectedPhrase) in acronymCases) {
-            val list = XyCore.dictQueryPinyin(acronym, 5)
-            assertTrue("缩写简拼 [$acronym] 必须召回短语 [$expectedPhrase]，实际: $list", list.contains(expectedPhrase))
-        }
-
-        val uniqueAcronyms = mapOf(
-            "srkl" to "生日快乐",
-            "zqsg" to "真情实感",
-            "bdjw" to "不懂就问",
-            "plmm" to "漂亮妹妹",
-            "dbq" to "对不起"
-        )
-        for ((acronym, expectedPhrase) in uniqueAcronyms) {
-            val list = XyCore.dictQueryPinyin(acronym, 5)
-            assertEquals("缩写简拼 [$acronym] 的首选必须为 [$expectedPhrase]", expectedPhrase, list.firstOrNull())
-        }
-        println("[OK] 首字母简拼 7 组主流短语召回与首选验证通过")
-    }
-
-    @Test
     fun test05_contextTransitionsMatrix() {
         val matrix = listOf(
             Triple("祝你", "生发", "生日快乐"),
@@ -319,25 +260,6 @@ class LmEnhancerTest {
     }
 
     @Test
-    fun test13_viterbiPinyinSentenceDecoding() {
-        if (!XyCore.isDictReady()) return
-
-        val pinyin = "wojuedezheshiyigefeichanghaoderen"
-        // 预热消除 JNI 首次方法解析开销
-        XyCore.lmDecodeSentence("", "nihao")
-        val startNanos = System.nanoTime()
-        val decoded = checkNotNull(XyCore.lmDecodeSentence("", pinyin))
-        val elapsedMs = (System.nanoTime() - startNanos) / 1_000_000.0
-        println("[OK] 整句拼音解码结果: [$pinyin] -> '$decoded' (耗时: ${String.format("%.3f", elapsedMs)}ms)")
-
-        assertTrue("整句必须解码出'我觉得'", decoded.contains("我觉得"))
-        assertTrue("整句必须解码出'一个'", decoded.contains("一个"))
-        assertTrue("整句必须解码出'非常'", decoded.contains("非常"))
-        assertTrue("整句必须包含'人'", decoded.contains("人"))
-        assertTrue("超长整句解码耗时必须在毫秒级 (< 15ms)", elapsedMs < 15.0)
-    }
-
-    @Test
     fun test14_pinyinUserLearningAndRollback() {
         val isolatedDir = File(tempDir, "isolated_py_mem_${System.nanoTime()}").apply { mkdirs() }
         XyCore.lmInit(isolatedDir.absolutePath)
@@ -371,62 +293,21 @@ class LmEnhancerTest {
     }
 
     @Test
-    fun test16_incompleteTrailingPinyinNotPolluted() {
-        if (!XyCore.isDictReady()) return
-
-        val incompletePinyin = "suoyouderendoushuowomenbuhes"
-        val decoded = XyCore.lmDecodeSentence("", incompletePinyin)
-
-        assertNotNull("末尾含未完成声母前缀时仍应平滑产出已完整音节的整句候选，消除候选栏闪烁", decoded)
-        if (!decoded.isNullOrEmpty()) {
-            val hasAscii = decoded.any { it in 'a'..'z' || it in 'A'..'Z' }
-            assertTrue("整句解码结果严禁包含任何未转化的英文字母: '$decoded'", !hasAscii)
-        }
-        println("[OK] 未完成末尾声母输入态纯净度与防闪烁平滑解码验证通过 (返回: '$decoded')")
-    }
-
-    @Test
     fun test17_adaptiveFlipGateShortPinyinStability() {
-        // 短拼音（<=3 字符）高门禁保护：常规微弱语境下保持原生高频单字首选
         val shortPy = "de"
         val cands = arrayOf("的", "得到", "德国")
         val order = checkNotNull(XyCore.lmRerank(shortPy, "我们", cands))
-        assertEquals("短拼音输入时强力保护原生第0位高频首选 [的]", 0, order[0])
-        println("[OK] 短拼音自适应翻转门禁稳定性验证通过")
+        assertEquals("短编码输入时强力保护原生第0位高频首选 [的]", 0, order[0])
+        println("[OK] 短编码翻转门禁稳定性验证通过")
     }
 
     @Test
     fun test18_longPinyinSyllableCoverageProtection() {
-        // 长拼音输入时，单字严禁截断翻转多音节候选
         val longPy = "chifandian"
         val cands = arrayOf("吃饭", "吃", "其他")
         val order = checkNotNull(XyCore.lmRerank(longPy, null, cands))
-        assertEquals("长拼音输入时单字 [吃] 严禁截断翻转多音节首选 [吃饭]", 0, order[0])
-        println("[OK] 长拼音音节覆盖率保护验证通过")
-    }
-
-    @Test
-    fun test19_syllableAmbiguityAndApostropheDecoding() {
-        if (!XyCore.isDictReady()) return
-
-        // 验证多音节切分与显式隔音符号解码
-        val decoded1 = checkNotNull(XyCore.lmDecodeSentence("", "shejifangan"))
-        assertEquals("连写歧义切分解码必须准确识别 [设计方案]", "设计方案", decoded1)
-
-        val decoded2 = checkNotNull(XyCore.lmDecodeSentence("", "sheji'fangan"))
-        assertEquals("显式隔音符号切分解码必须准确识别 [设计方案]", "设计方案", decoded2)
-
-        val decoded3 = checkNotNull(XyCore.lmDecodeSentence("", "womenquchifan"))
-        assertEquals("多音节连贯解码必须识别 [我们去吃饭]", "我们去吃饭", decoded3)
-
-        val decoded4 = checkNotNull(XyCore.lmDecodeSentence("", "jin'tian'tian'qi'zhen'hao"))
-        assertEquals("全音节显式隔音符号解码必须识别 [今天天气真好]", "今天天气真好", decoded4)
-
-        // 验证跨词音节边界歧义 (很深奥)
-        val decoded5 = checkNotNull(XyCore.lmDecodeSentence("", "henshenao"))
-        assertEquals("跨词音节边界歧义解码必须准确识别 [很深奥]", "很深奥", decoded5)
-
-        println("[OK] 词格多路径音节歧义切分与显式隔音符号解码全量验证通过")
+        assertEquals("长编码输入时单字 [吃] 严禁截断翻转多字首选 [吃饭]", 0, order[0])
+        println("[OK] 长编码防单字截断保护验证通过")
     }
 
     @Test
@@ -455,9 +336,6 @@ class LmEnhancerTest {
         val isolatedDir = File(tempDir, "isolated_universal_${System.nanoTime()}").apply { mkdirs() }
         XyCore.lmInit(isolatedDir.absolutePath)
         XyCore.lmClearUserMemory()
-
-        // 验证通用模式开关切换
-        XyCore.lmSetQuanpinMode(false)
 
         // 添加自定义快捷短语 (按键编码触发与上文语境触发)
         val addedCode = XyCore.lmAddCustomPhrase("dz", "常用收货地址", false)

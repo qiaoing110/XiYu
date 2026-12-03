@@ -7,7 +7,6 @@ import android.text.Html
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
-import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -20,7 +19,7 @@ import java.net.URL
 import java.net.URLDecoder
 
 // GitHub Releases 的 Atom 订阅不走 REST API 限流，公共仓库可直接读取
-private const val UPDATE_FEED_URL = "https://github.com/qiaoing888/XiYu/releases.atom"
+private const val UPDATE_FEED_URL = "https://github.com/qiaoing110/XiYu/releases.atom"
 private const val UPDATE_PREFS = "update_state"
 private const val KEY_LAST_CHECK = "last_check"
 private const val KEY_LATEST_TAG = "latest_tag"

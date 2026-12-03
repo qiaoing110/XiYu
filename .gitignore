@@ -17,7 +17,6 @@ local.properties
 
 # Generated embedded lexicon/model (build artifact, not source)
 app/src/main/cpp/xy_embedded.bin
-docs/lexicon-build/*.bin
 
 # Keystore files
 *.jks

@@ -101,23 +101,11 @@ class MainActivity : AppCompatActivity() {
             binding.layoutRadixRules.visibility = if (enabled) View.VISIBLE else View.GONE
         }
 
-        // 1. 通用开关：智能记忆与重排 · 通用 (适配全拼/双拼/五笔/九键)
+        // 1. 通用开关：智能记忆与重排 (适配全拼/双拼/五笔/九键)
         bindSwitch(binding.switchLm, binding.rowLm, binding.boxLm, binding.iconLm, Prefs.LM_ENABLED) { enabled ->
             if (!programmaticChange) {
                 Prefs.write(Prefs.LM_LEARNING, enabled)
-                Prefs.write(Prefs.LM_NEXT_WORD, enabled)
             }
-        }
-
-        // 2. 全拼专属开关：全拼整句与词库 · 全拼 (双拼/五笔用户可单独关闭)
-        bindSwitch(
-            binding.switchLmQuanpin,
-            binding.rowLmQuanpin,
-            binding.boxLmQuanpin,
-            binding.iconLmQuanpin,
-            Prefs.LM_QUANPIN_MODE
-        ) { quanpinEnabled ->
-            XyCore.lmSetQuanpinMode(quanpinEnabled)
         }
 
         bindSwitch(
@@ -128,7 +116,7 @@ class MainActivity : AppCompatActivity() {
             Prefs.LM_EMOTICON
         )
 
-        // 3. 个人词库管理入口
+        // 2. 个人词库管理入口
         binding.rowLmLexiconManager.setOnClickListener { showLexiconManagerDialog() }
         binding.layoutLexiconGuide.setOnClickListener { showLexiconManagerDialog() }
 
@@ -204,11 +192,9 @@ class MainActivity : AppCompatActivity() {
         binding.layoutRadixRules.visibility = if (radix) View.VISIBLE else View.GONE
 
         syncSingleSwitch(binding.switchLm, binding.boxLm, binding.iconLm, Prefs.LM_ENABLED)
-        syncSingleSwitch(binding.switchLmQuanpin, binding.boxLmQuanpin, binding.iconLmQuanpin, Prefs.LM_QUANPIN_MODE)
         syncSingleSwitch(binding.switchLmEmoticon, binding.boxLmEmoticon, binding.iconLmEmoticon, Prefs.LM_EMOTICON)
 
         XyCore.lmSetLongPhraseAggressive(Prefs.read(Prefs.LM_LONG_PHRASE_AGGRESSIVE))
-        XyCore.lmSetQuanpinMode(Prefs.read(Prefs.LM_QUANPIN_MODE))
 
         syncSingleSwitch(binding.switchKeysCafe, binding.boxKeysCafe, binding.iconKeysCafe, Prefs.KEYSCAFE_BYPASS)
         syncSingleSwitch(binding.switchLab, binding.boxLab, binding.iconLab, Prefs.LAB)
@@ -335,7 +321,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateDictEngineStatus() {
-        val isReady = XyCore.isDictReady() && XyCore.isLmReady()
+        val isReady = XyCore.isLmReady()
 
         val boxColor = ContextCompat.getColor(this, if (isReady) R.color.xy_status_on_bg else R.color.xy_icon_box_off)
         val iconColor = ContextCompat.getColor(this, if (isReady) R.color.xy_status_on_dot else R.color.xy_icon_tint_off)
@@ -353,9 +339,9 @@ class MainActivity : AppCompatActivity() {
 
         binding.textDictSubtitle.text = getString(if (isReady) R.string.xy_dict_desc_dynamic else R.string.xy_dict_desc_offline)
 
-        val rawInfo = if (isReady) XyCore.getDictInfo() else ""
+        val rawInfo = if (isReady) XyCore.getLmInfo() else ""
         binding.textDictInfo.text = rawInfo
-            .substringAfter(" · ", rawInfo)
+            .substringAfter(": ", rawInfo)
             .ifBlank { getString(R.string.xy_engine_card_unloaded) }
     }
 
@@ -426,7 +412,7 @@ class MainActivity : AppCompatActivity() {
             binding.textDoubaoTestStatus.text = getString(R.string.xy_voice_doubao_testing)
             binding.textDoubaoTestStatus.setTextColor(getColor(R.color.xy_subtitle))
 
-            DoubaoStreamVoiceEngine.testConnection(key, cluster = "volc.seedasr.sauc.duration") { success, msg ->
+            DoubaoStreamVoiceEngine.testConnection(key) { success, msg ->
                 binding.textDoubaoTestStatus.text = msg
                 binding.textDoubaoTestStatus.setTextColor(
                     getColor(if (success) R.color.xy_status_on_text else R.color.xy_status_off_text)
@@ -436,18 +422,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun syncDoubaoVoice() {
-        val savedKey = Prefs.readString(Prefs.VOICE_DOUBAO_API_KEY).ifBlank {
-            Prefs.readString(Prefs.VOICE_DOUBAO_TOKEN)
-        }
+        val savedKey = Prefs.readString(Prefs.VOICE_DOUBAO_API_KEY)
         val currentText = binding.editDoubaoApiKey.text?.toString()?.trim().orEmpty()
-        if (savedKey.isNotEmpty() && savedKey != currentText && !binding.editDoubaoApiKey.hasFocus()) {
-            isSyncingDoubaoKey = true
-            try {
-                binding.editDoubaoApiKey.setText(savedKey)
-            } finally {
-                isSyncingDoubaoKey = false
-            }
-        } else if (currentText.isEmpty() && savedKey.isNotEmpty()) {
+        if (savedKey.isNotEmpty() && (currentText.isEmpty() || (savedKey != currentText && !binding.editDoubaoApiKey.hasFocus()))) {
             isSyncingDoubaoKey = true
             try {
                 binding.editDoubaoApiKey.setText(savedKey)

@@ -24,7 +24,7 @@ def main() -> int:
     out = subprocess.run(
         ["keytool", "-list", "-v", "-keystore", keystore,
          "-alias", alias, "-storepass", storepass],
-        check=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        check=True, text=True, errors="replace", stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
     ).stdout
     m = re.search(r"SHA256:\s*([0-9A-Fa-f:]+)", out)
     if not m:

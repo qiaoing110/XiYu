@@ -11,6 +11,66 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import io.github.libxposed.api.XposedModule
 
+internal data class VoiceFinalCommitPlan(
+    val deleteBeforeLength: Int,
+    val textToCommit: String
+)
+
+/**
+ * 计算豆包语音最终上屏动作（在已先执行 setComposingText("", 1) + finishComposingText() 之后调用）：
+ * 1. 若原 Composing 仍处于活跃态，清空后 afterComposingClearedBefore 只剩会话前文 sessionPrefixBefore，直接提交 targetText；
+ * 2. 若原 Composing 已被宿主或键盘提前固化，afterComposingClearedBefore 末尾仍保留了本轮语音文本：
+ *    - 完全相同则跳过重复提交；
+ *    - 仅多出尾部增量（如句末标点）则仅提交差量后缀；
+ *    - 发生改写则先删掉提前固化的旧文本再提交 targetText。
+ */
+internal fun planVoiceFinalCommit(
+    sessionPrefixBefore: String,
+    afterComposingClearedBefore: String?,
+    lastComposedText: String,
+    targetText: String
+): VoiceFinalCommitPlan {
+    if (targetText.isBlank()) return VoiceFinalCommitPlan(0, "")
+    val after = afterComposingClearedBefore ?: return VoiceFinalCommitPlan(0, targetText)
+
+    if (lastComposedText.isNotBlank() && after.endsWith(sessionPrefixBefore + lastComposedText)) {
+        return when {
+            targetText == lastComposedText -> VoiceFinalCommitPlan(0, "")
+            targetText.startsWith(lastComposedText) ->
+                VoiceFinalCommitPlan(0, targetText.substring(lastComposedText.length))
+            else -> VoiceFinalCommitPlan(lastComposedText.length, targetText)
+        }
+    }
+
+    if (after.endsWith(sessionPrefixBefore + targetText)) {
+        return VoiceFinalCommitPlan(0, "")
+    }
+
+    return VoiceFinalCommitPlan(0, targetText)
+}
+
+/**
+ * 判断是否应拦截非豆包发起的 InputConnection 提交：
+ * 1. 豆包自身提交期间一律放行；
+ * 2. 豆包录音/收敛期（isDoubaoSessionActive）一律拦截；
+ * 3. 松手后的冷却窗口期内：若用户未触屏打字则全部拦截；若已触屏按键，仅放行单字符物理按键，继续拦截长句原生语音结果。
+ */
+internal fun shouldBlockNativeVoiceCommit(
+    isDoubaoCommitting: Boolean,
+    isDoubaoSessionActive: Boolean,
+    nowUptimeMs: Long,
+    blockNativeUntilMs: Long,
+    touchReleasedGuard: Boolean,
+    committedText: CharSequence? = null
+): Boolean {
+    if (isDoubaoCommitting) return false
+    if (isDoubaoSessionActive) return true
+    if (nowUptimeMs >= blockNativeUntilMs) return false
+    if (!touchReleasedGuard) return true
+    val len = committedText?.length ?: 0
+    return len > 1
+}
+
 /** 语音丝绸动效与空格松手即停 */
 object VoiceUiHooks {
 
@@ -33,6 +93,7 @@ object VoiceUiHooks {
     private const val FROST_ALPHA = 0.88f
     private const val BLUR_DP = 2f
     private const val INPUT_CONNECTION_CLASS = "jh.a"
+    private const val NATIVE_BLOCK_COOLDOWN_MS = 3500L
 
     // 状态与视图引用
     @Volatile
@@ -42,6 +103,8 @@ object VoiceUiHooks {
     @Volatile private var isDoubaoCommitted = false
     @Volatile private var isDoubaoCommitting = false
     @Volatile private var blockNativeUntil = 0L // 拦截原生语音的截止时间（uptimeMillis）
+    @Volatile private var touchReleasedGuard = false
+    @Volatile private var sessionPrefixBefore = ""
     @Volatile private var lastComposedText = ""
     @Volatile private var currentSessionId = 0
 
@@ -250,8 +313,8 @@ object VoiceUiHooks {
                     if (ev != null) {
                         val a = ev.actionMasked
                         if (!listening && a == android.view.MotionEvent.ACTION_DOWN) {
-                            // 触屏按键：放行物理输入，并立即封口上一句在途语音
-                            blockNativeUntil = 0L
+                            // 触屏按键：放行单字符物理按键，并立即封口上一句在途豆包语音（保留多字原生语音冷却拦截）
+                            touchReleasedGuard = true
                             if (isDoubaoSessionActive && !isDoubaoCommitted) {
                                 commitFinalText(currentSessionId, lastComposedText)
                             }
@@ -429,8 +492,6 @@ object VoiceUiHooks {
 
     private fun startDoubaoStream() {
         val apiKey = ConfigStore.voiceDoubaoApiKey
-        val appId = ConfigStore.voiceDoubaoAppId
-        val cluster = ConfigStore.voiceDoubaoCluster
         if (apiKey.isBlank()) {
             XLog.e("未配置豆包 API Key，跳过豆包流式识别", null)
             return
@@ -444,13 +505,15 @@ object VoiceUiHooks {
         val mySessionId = ++currentSessionId
         isDoubaoSessionActive = true
         isDoubaoCommitted = false
+        touchReleasedGuard = false
         blockNativeUntil = Long.MAX_VALUE
         lastComposedText = ""
+        sessionPrefixBefore = runCatching {
+            service?.currentInputConnection?.getTextBeforeCursor(24, 0)?.toString().orEmpty()
+        }.getOrDefault("")
 
         DoubaoStreamVoiceEngine.start(
             apiKey = apiKey,
-            appId = appId,
-            cluster = cluster,
             callback = object : DoubaoStreamVoiceEngine.StreamCallback {
                 override fun onListeningStarted() {
                     XLog.i("DoubaoStreamVoice: 开始聆听推流 (sid=$mySessionId)")
@@ -490,8 +553,8 @@ object VoiceUiHooks {
     private fun stopDoubaoStream() {
         val sid = currentSessionId
         if (!isDoubaoSessionActive || isDoubaoCommitted) return
-        // 松手后预留 1500ms 拦截窗口，触屏按键打字时会被 ACTION_DOWN 立即重置
-        blockNativeUntil = android.os.SystemClock.uptimeMillis() + 1500L
+        touchReleasedGuard = false
+        blockNativeUntil = android.os.SystemClock.uptimeMillis() + NATIVE_BLOCK_COOLDOWN_MS
         DoubaoStreamVoiceEngine.stop { finalResult ->
             onMain { commitFinalText(sid, finalResult) }
         }
@@ -501,20 +564,47 @@ object VoiceUiHooks {
         if (sessionId != currentSessionId || isDoubaoCommitted) return
         isDoubaoCommitted = true
         isDoubaoSessionActive = false
-        blockNativeUntil = android.os.SystemClock.uptimeMillis() + 1500L
+        touchReleasedGuard = false
+        blockNativeUntil = android.os.SystemClock.uptimeMillis() + NATIVE_BLOCK_COOLDOWN_MS
 
         val ic = service?.currentInputConnection
-        val commitContent = text.ifBlank { lastComposedText }
+        val prevComposed = lastComposedText
+        val commitContent = text.ifBlank { prevComposed }
         lastComposedText = ""
         if (ic != null) {
             isDoubaoCommitting = true
             try {
-                if (commitContent.isNotBlank()) {
-                    ic.setComposingText(commitContent, 1)
+                ic.beginBatchEdit()
+                try {
+                    if (prevComposed.isNotEmpty()) {
+                        ic.setComposingText("", 1)
+                    }
                     ic.finishComposingText()
-                    XLog.i("DoubaoStreamVoice: 最终上屏 -> $commitContent (sid=$sessionId)")
-                } else {
-                    ic.finishComposingText()
+
+                    if (commitContent.isNotBlank()) {
+                        val lookbackLen = sessionPrefixBefore.length + maxOf(prevComposed.length, commitContent.length) + 16
+                        val afterClearBefore = runCatching {
+                            ic.getTextBeforeCursor(lookbackLen, 0)?.toString()
+                        }.getOrNull()
+
+                        val plan = planVoiceFinalCommit(
+                            sessionPrefixBefore = sessionPrefixBefore,
+                            afterComposingClearedBefore = afterClearBefore,
+                            lastComposedText = prevComposed,
+                            targetText = commitContent
+                        )
+                        if (plan.deleteBeforeLength > 0) {
+                            ic.deleteSurroundingText(plan.deleteBeforeLength, 0)
+                        }
+                        if (plan.textToCommit.isNotEmpty()) {
+                            ic.commitText(plan.textToCommit, 1)
+                            XLog.i("DoubaoStreamVoice: 最终上屏 -> ${plan.textToCommit} (sid=$sessionId)")
+                        } else {
+                            XLog.i("DoubaoStreamVoice: 文本已在屏，跳过重复写入 -> $commitContent (sid=$sessionId)")
+                        }
+                    }
+                } finally {
+                    runCatching { ic.endBatchEdit() }
                 }
             } finally {
                 isDoubaoCommitting = false
@@ -522,28 +612,53 @@ object VoiceUiHooks {
         }
     }
 
-    private fun shouldBlockNativeInput(): Boolean {
-        if (isDoubaoCommitting) return false
-        return isDoubaoSessionActive || android.os.SystemClock.uptimeMillis() < blockNativeUntil
+    private fun shouldBlockNativeInput(committedText: CharSequence? = null): Boolean {
+        return shouldBlockNativeVoiceCommit(
+            isDoubaoCommitting = isDoubaoCommitting,
+            isDoubaoSessionActive = isDoubaoSessionActive,
+            nowUptimeMs = android.os.SystemClock.uptimeMillis(),
+            blockNativeUntilMs = blockNativeUntil,
+            touchReleasedGuard = touchReleasedGuard,
+            committedText = committedText
+        )
     }
 
     private fun hookInputConnection(module: XposedModule, classLoader: ClassLoader) {
         val icCls = Reflect.findClassIfExists(INPUT_CONNECTION_CLASS, classLoader) ?: return
-        Reflect.method(icCls, "commitText", CharSequence::class.java, java.lang.Integer.TYPE)?.let { m ->
-            XLog.safe("VoiceUiHooks.blockNativeCommit") {
-                module.hook(m).intercept { chain ->
-                    if (shouldBlockNativeInput()) {
-                        XLog.i("VoiceUiHooks: 拦截原生语音冲突 commitText -> ${chain.getArg(0)}")
-                        return@intercept true
+        icCls.declaredMethods
+            .filter { it.name == "commitText" && it.parameterTypes.firstOrNull() == CharSequence::class.java }
+            .forEach { m ->
+                XLog.safe("VoiceUiHooks.blockNativeCommit.${m.parameterCount}") {
+                    module.hook(m).intercept { chain ->
+                        val text = chain.getArg(0) as? CharSequence
+                        if (shouldBlockNativeInput(text)) {
+                            XLog.i("VoiceUiHooks: 拦截原生语音冲突 commitText -> $text")
+                            return@intercept true
+                        }
+                        chain.proceed()
                     }
-                    chain.proceed()
                 }
             }
-        }
-        Reflect.method(icCls, "setComposingText", CharSequence::class.java, java.lang.Integer.TYPE)?.let { m ->
-            XLog.safe("VoiceUiHooks.blockNativeComposing") {
+
+        icCls.declaredMethods
+            .filter { it.name == "setComposingText" && it.parameterTypes.firstOrNull() == CharSequence::class.java }
+            .forEach { m ->
+                XLog.safe("VoiceUiHooks.blockNativeComposing.${m.parameterCount}") {
+                    module.hook(m).intercept { chain ->
+                        val text = chain.getArg(0) as? CharSequence
+                        if (shouldBlockNativeInput(text)) {
+                            return@intercept true
+                        }
+                        chain.proceed()
+                    }
+                }
+            }
+
+        Reflect.method(icCls, "finishComposingText")?.let { m ->
+            XLog.safe("VoiceUiHooks.blockNativeFinishComposing") {
                 module.hook(m).intercept { chain ->
-                    if (shouldBlockNativeInput()) {
+                    if (!isDoubaoCommitting && isDoubaoSessionActive) {
+                        XLog.i("VoiceUiHooks: 拦截原生语音提前 finishComposingText")
                         return@intercept true
                     }
                     chain.proceed()

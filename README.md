@@ -25,9 +25,10 @@
 - 原生三星键盘在关闭「在导航条上显示输入法按钮」时，会长按禁用空格与侧键语音。
 - 本模块解除该限制，无需保留底部导航条小白条即可长按触发语音输入。
 
-### 2. 语音长按即说（松手即停）
+### 2. 语音长按即说与流式识别（可选）
 - 支持对讲机式交互：长按空格说话，松手立即结束录音并提交文本上屏。
 - 优化长按录音界面的视觉波形，复用 Canvas 绘图对象避免频繁分配引起主线程掉帧。
+- 支持可选启用火山引擎豆包流式语音识别（WebSocket 实时边说边出字，需在设置中自行填入 API Key）。
 
 ### 3. 验证码识别与候选直推
 - 解除系统对第三方应用的识别限制，自动从短信与应用通知提取验证码。
@@ -40,20 +41,23 @@
 - **程序员进制**：支持前缀（`0xFF=`、`0b1010=`）与后缀（`255hex=`、`10bin=`）在十进制与二进制/八进制/十六进制之间互相转换。
 - **精准上屏**：点击结果候选直接填入输入框，底层由 C++ 原生计算求值，并自动过滤日期、IP 与普通纯数字。
 
-### 5. 本地中文词库与统计语言模型
-- 内置 92 万词条与 N-gram 统计语言模型，下沉至 C++ 原生动态库（`libxycore.so`）。
-- 采用 Darts 双数组字典树（Double-Array Trie）实现快速检索，支持全拼精确匹配与拼音简拼映射。
-- 采用只读内存映射（mmap）按需调页，不占用 JVM 堆内存。
-- 支持基于本地输入习惯的自学习记忆，可在管理面板中随时重置。
+### 5. 本地语言模型重排与个人词库管理
+- 内置 N-gram 统计语言模型（约 4.7 MB），下沉至 C++ 原生动态库（`libxycore.so`），通过 `.rodata` 只读段嵌入与 Darts 双数组字典树（Double-Array Trie）零拷贝检索，不占用 JVM 堆内存。
+- 通用支持全拼、双拼、五笔、九键等多种中文输入方案的语境重排与本地自学习记忆。
+- 内置个人词库管理面板：支持自学习记忆查看与一键清空、编码触发 / 上文语境触发快捷短语、坏词剔除与防复发压制，以及 TSV 格式备份导入导出与跨进程实时同步。
 
-### 6. Keys Cafe 布局必填按键解锁
+### 6. 候选栏 6 列网格与键盘卡片主题
+- 候选栏顶栏与展开面板按 6 列网格排版并绘制竖线分隔符，单字固定一屏 6 个，多字词按实际测量宽度向上取整占格。
+- 将键盘根布局裁剪为顶部 20dp 圆角卡片并叠加日夜自适应边缘微光，隐藏展开按钮下方角标。
+
+### 7. Keys Cafe 布局必填按键解锁
 - 解决 Keys Cafe 在自定义键盘布局时强制保留空格、退格、回车等星标按键的限制。
 - 允许自由删除或替换任意按键，设计极简与个性化排布。
 
-### 7. 三星键盘隐藏开发者选项
+### 8. 三星键盘隐藏开发者选项
 - 直接开启三星键盘内置的 Developer Options 调试面板，方便查看按键落点、防误触边界与内部状态。
 
-### 8. 国行三星钱包与交通卡免改分区支持
+### 9. 国行三星钱包与交通卡免改分区支持
 - **系统属性运行时伪装**：针对三星钱包（Samsung Wallet）、支付框架（Samsung Pay Framework）及银联 TSM 服务，定向伪装 CSC / Sales Code 为国行 `CHC` 环境。
 - **免改分区**：针对港版、台版等 One UI 设备，无需刷入国行 CSC 固件、无需修改 prism / optics 系统分区即可解除地域封锁。
 - **全功能可用**：完整支持国行交通卡（全国交通联合卡/城市交通卡等）开卡、充值、刷卡进出站与 NFC 息屏刷卡。
@@ -66,7 +70,7 @@
 - **现代化 Hook 架构**：基于 libxposed API 100+ 规范开发，兼容主流 LSPosed 运行环境。
 - **16 KB 页面对齐**：Native 动态库与构建产物适配 Android 15/16 严格 16 KB 边界对齐规范。
 - **输入热路径低开销**：非中文输入（如英文键盘）或功能关闭时采用快速路径短路，直接跳过拦截逻辑，不拖慢按键输入响应速度。
-- **C++ Native 核心下沉**：算式求值、高频字符正则过滤与 Trie 词库检索下沉至 Native 层，减少 JNI 开销与避免反编译直接泄露业务逻辑。
+- **C++ Native 核心下沉**：算式求值、高频字符正则过滤、N-gram 模型检索与用户记忆下沉至 Native 层，减少 JNI 开销。
 
 ---
 
@@ -87,26 +91,21 @@
    - `com.samsung.android.spay`（三星钱包，使用国行钱包伪装时勾选）
    - `com.samsung.android.spayfw`（三星支付框架，使用国行钱包伪装时勾选）
    - `com.unionpay.tsmservice`（银联可信服务，使用交通卡时勾选）
+   - `com.samsung.android.samsungpass` / `com.samsung.android.mobileservice` / `com.samsung.android.dkey`（三星钱包联动组件，按需勾选）
 4. 重启对应应用生效。
 
 ---
 
 ## 编译构建
 
-### 1. 构建 Release APK
-```bash
-./gradlew assembleRelease
-# 产物位置: app/build/outputs/apk/release/app-release.apk
-```
-
-### 2. 词库与模型构建说明
-仓库代码不包含编译生成的二进制词库文件 `app/src/main/cpp/xy_embedded.bin`（约 54 MB）。如需自行构建内置数据：
+### 1. 前置准备：内置模型与签名配置
+仓库代码不包含编译生成的二进制模型文件 `app/src/main/cpp/xy_embedded.bin`（约 4.7 MB），直接构建 Native 库会缺少 `.incbin` 输入文件。请先生成该文件：
 
 ```bash
 # 编译构建工具
 g++ -O2 -std=c++17 tools/build_embedded_data.cpp -o build_embedded_data
 
-# 生成内置词库
+# 生成内置数据
 ./build_embedded_data \
   --dict-dir /path/to/cn_dicts \
   --gram /path/to/wanxiang-lts-zh-hans.gram \
@@ -114,7 +113,17 @@ g++ -O2 -std=c++17 tools/build_embedded_data.cpp -o build_embedded_data
   --out app/src/main/cpp/xy_embedded.bin --stats
 ```
 
-> **注意**：Native 层包含发布证书指纹校验逻辑。若使用自定义签名证书，请运行 `python3 tools/update_expected_cert.py <keystore> <alias> <storepass>` 更新指纹常量后再行打包。
+参考 `local.properties.example` 与 `keystore.properties.example` 配置本地 SDK 与签名密钥：
+- 若使用自定义签名证书，请先运行以下命令更新 Native 层内置证书指纹，再打 Release 包：
+```bash
+python3 tools/update_expected_cert.py <keystore> <alias> <storepass>
+```
+
+### 2. 构建 Release APK
+```bash
+./gradlew assembleRelease
+# 产物位置: app/build/outputs/apk/release/app-release.apk
+```
 
 ---
 

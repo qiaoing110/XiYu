@@ -1,5 +1,6 @@
 package com.keyscafe.unlock
 
+import android.annotation.SuppressLint
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
@@ -34,6 +35,7 @@ import kotlin.math.sqrt
 object DoubaoStreamVoiceEngine {
 
     private const val WS_URL = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async"
+    private const val DEFAULT_RESOURCE_ID = "volc.seedasr.sauc.duration"
     private const val SAMPLE_RATE = 16000
     // 50ms 分帧（1600 字节）
     private const val FRAME_MS = 50
@@ -50,7 +52,6 @@ object DoubaoStreamVoiceEngine {
     private const val MSG_SERVER_ACK = 11
     private const val MSG_ERROR_SERVER_RESPONSE = 15
 
-    private const val FLAG_NO_SEQUENCE = 0b0000
     private const val FLAG_POS_SEQUENCE = 0b0001
     // 负序号尾包（含 sequence 且 sequence 为负）
     private const val FLAG_NEG_SEQUENCE = 0b0011
@@ -93,10 +94,9 @@ object DoubaoStreamVoiceEngine {
     }
 
     /** 异步启动录音与流式推流，不阻塞主线程动画 */
+    @SuppressLint("MissingPermission")
     fun start(
         apiKey: String,
-        appId: String = "",
-        cluster: String = "volc.seedasr.sauc.duration",
         callback: StreamCallback
     ) {
         if (apiKey.isBlank()) {
@@ -175,7 +175,7 @@ object DoubaoStreamVoiceEngine {
             }
 
             val reqId = UUID.randomUUID().toString()
-            val request = buildWebSocketRequest(apiKey, appId, cluster, reqId)
+            val request = buildWebSocketRequest(apiKey, reqId)
 
             val wsInstance = okHttpClient.newWebSocket(request, object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -291,15 +291,15 @@ object DoubaoStreamVoiceEngine {
 
     private fun deliverStopIfPending(sessionId: Int, finalText: String): Boolean {
         if (sessionId != activeSessionId) return false
+        val cb = pendingStopCallback ?: return false
         if (!stopDelivered.compareAndSet(false, true)) return false
 
-        val cb = pendingStopCallback
         pendingStopCallback = null
         val ws = currentWebSocket
         currentWebSocket = null
 
         mainHandler.post {
-            cb?.invoke(finalText)
+            cb.invoke(finalText)
         }
         runCatching { ws?.close(1000, "Done") }
         return true
@@ -325,8 +325,6 @@ object DoubaoStreamVoiceEngine {
 
     fun testConnection(
         apiKey: String,
-        appId: String = "",
-        cluster: String = "volc.seedasr.sauc.duration",
         onResult: (Boolean, String) -> Unit
     ) {
         if (apiKey.isBlank()) {
@@ -334,7 +332,7 @@ object DoubaoStreamVoiceEngine {
             return
         }
         val reqId = UUID.randomUUID().toString()
-        val request = buildWebSocketRequest(apiKey, appId, cluster, reqId)
+        val request = buildWebSocketRequest(apiKey, reqId)
         val finished = AtomicBoolean(false)
 
         fun notifyOnce(ok: Boolean, msg: String) {
@@ -458,24 +456,15 @@ object DoubaoStreamVoiceEngine {
 
     private fun buildWebSocketRequest(
         apiKey: String,
-        appId: String,
-        cluster: String,
         reqId: String
     ): Request {
-        val targetCluster = if (cluster.isBlank()) "volc.seedasr.sauc.duration" else cluster.trim()
-        val builder = Request.Builder()
+        return Request.Builder()
             .url(WS_URL)
-            .addHeader("X-Api-Resource-Id", targetCluster)
+            .addHeader("X-Api-Resource-Id", DEFAULT_RESOURCE_ID)
             .addHeader("X-Api-Request-Id", reqId)
             .addHeader("X-Api-Connect-Id", reqId)
-
-        if (appId.isNotBlank()) {
-            builder.addHeader("X-Api-App-Key", appId.trim())
-            builder.addHeader("X-Api-Access-Key", apiKey.trim())
-        } else {
-            builder.addHeader("X-Api-Key", apiKey.trim())
-        }
-        return builder.build()
+            .addHeader("X-Api-Key", apiKey.trim())
+            .build()
     }
 
     private fun parseErrorResponse(data: ByteArray): Pair<Int, String> {

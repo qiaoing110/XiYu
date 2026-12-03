@@ -15,9 +15,6 @@ object Prefs {
     const val VOICE_MELT = "voice_melt"
     const val VOICE_DOUBAO_ENABLED = "voice_doubao_enabled"
     const val VOICE_DOUBAO_API_KEY = "voice_doubao_api_key"
-    const val VOICE_DOUBAO_APP_ID = "voice_doubao_app_id"
-    const val VOICE_DOUBAO_TOKEN = "voice_doubao_token"
-    const val VOICE_DOUBAO_CLUSTER = "voice_doubao_cluster"
     const val OTP_ENHANCE = "otp_enhance"
     const val LAB = "lab"
     const val KEYSCAFE_BYPASS = "keyscafe_bypass"
@@ -27,10 +24,8 @@ object Prefs {
     const val CALC_RMB = "calc_rmb"
     const val CALC_RADIX = "calc_radix"
     const val LM_ENABLED = "lm_enabled"
-    const val LM_QUANPIN_MODE = "lm_quanpin_mode"
     const val LM_EMOTICON = "lm_emoticon"
     const val LM_LEARNING = "lm_learning"
-    const val LM_NEXT_WORD = "lm_next_word"
     const val LM_LONG_PHRASE_AGGRESSIVE = "lm_long_phrase_aggressive"
     const val LM_CLEAR_TIMESTAMP = "lm_clear_timestamp"
     const val LM_LEXICON_VERSION = "lm_lexicon_version"
@@ -43,16 +38,14 @@ object Prefs {
         OTP_ENHANCE to true,
         LAB to false,
         KEYSCAFE_BYPASS to false,
-        CN_WALLET to true,
+        CN_WALLET to false,
         CALC_ENABLED to true,
         CALC_REPLACE_EXPR to true,
         CALC_RMB to true,
         CALC_RADIX to true,
         LM_ENABLED to true,
-        LM_QUANPIN_MODE to true,
         LM_EMOTICON to false,
         LM_LEARNING to true,
-        LM_NEXT_WORD to true,
         LM_LONG_PHRASE_AGGRESSIVE to true,
     )
 
@@ -112,9 +105,6 @@ object Prefs {
         XLog.i("Prefs.write key=$key val=$value commit=$success")
         notifyChange(key)
     }
-
-    fun readLong(key: String, def: Long = 0L): Long =
-        service?.getRemotePreferences(GROUP)?.getLong(key, def) ?: def
 
     fun writeLong(key: String, value: Long) {
         val sp = service?.getRemotePreferences(GROUP)
@@ -182,7 +172,7 @@ object Prefs {
             listOf(
                 "com.samsung.android.honeyboard",
                 "com.samsung.android.keyscafe",
-                "com.samsung.android.rubin.app"
+                "com.samsung.android.smartsuggestions"
             ).forEach { pkg ->
                 val intent = Intent(ACTION_CONFIG_CHANGED).apply {
                     setPackage(pkg)

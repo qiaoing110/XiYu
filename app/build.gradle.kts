@@ -38,8 +38,8 @@ android {
         applicationId = "com.keyscafe.unlock"
         minSdk = 28
         targetSdk = 34
-        versionCode = 8
-        versionName = "3.0"
+        versionCode = 37
+        versionName = "3.1"
 
         ndk {
             abiFilters.add("arm64-v8a")
